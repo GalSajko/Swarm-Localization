@@ -1,7 +1,8 @@
-"""One agent of the online stage: grid search in its own cell, feature selection, stop rule and re-centering.
+"""One agent of the online stage: grid search in its own cell, feature selection and stop rule.
 
 Positions are map pixel coordinates (x, y). An agent never uses them to localize itself: its own position estimate is the map position of the
-feature it matched (see SearchAgent.recenter). The simulation uses true positions only to take photos and to emulate flying.
+feature it matched minus the feature's pixel offset in its photo (see SearchAgent.observe). The simulation uses true positions only to take photos
+and to emulate flying.
 """
 
 import cv2
@@ -28,8 +29,8 @@ def take_photo(image, center):
             keypoints, known only to the simulation), 'responses' and 'descriptors' (RootSIFT). The keypoint arrays are empty if no feature was
             detected.
     """
-    x0 = int(np.clip(round(center[0] - VIEW_WIDTH / 2), 0, image.shape[1] - VIEW_WIDTH))
-    y0 = int(np.clip(round(center[1] - VIEW_HEIGHT / 2), 0, image.shape[0] - VIEW_HEIGHT))
+    x0 = min(max(round(center[0] - VIEW_WIDTH / 2), 0), image.shape[1] - VIEW_WIDTH)
+    y0 = min(max(round(center[1] - VIEW_HEIGHT / 2), 0), image.shape[0] - VIEW_HEIGHT)
     photo, photo_to_map = degrade_drone_photo(image, x0, y0, (VIEW_WIDTH, VIEW_HEIGHT))
     keypoints, descriptors = constants.SIFT_EXTRACTOR.detectAndCompute(photo, None)
     view_center = np.array([x0 + VIEW_WIDTH / 2, y0 + VIEW_HEIGHT / 2])
@@ -106,23 +107,20 @@ def calculate_lawnmower_path(cell_bounds, sweep_axis, path_length):
     return np.stack([np.interp(distances, cumulative_lengths, vertices[:, 0]), np.interp(distances, cumulative_lengths, vertices[:, 1])], axis = 1)
 
 class SearchAgent:
-    """Agent that sweeps its cell until its strongest feature passes the stop rule, then re-centers on it."""
+    """Agent that sweeps its cell until the Lowe ratio of its strongest feature is below the stop threshold, then stays where it is and observes that
+    feature."""
 
-    def __init__(self, agent_id, cell_bounds, sweep_axis, stop_rule, stop_threshold):
+    def __init__(self, agent_id, cell_bounds, sweep_axis, stop_threshold = None):
         """Initialize the agent at the start of its lawnmower path.
 
         Args:
             agent_id (int): Index of the agent.
             cell_bounds (tuple[float, float, float, float]): Min x, max x, min y and max y of its search cell.
             sweep_axis (str): 'horizontal' or 'vertical'.
-            stop_rule (str): 'response' or 'lowe' (see constants.STOP_RULE).
-            stop_threshold (float): Response threshold or Lowe ratio threshold.
+            stop_threshold (float, optional): Lowe ratio below which the agent stops. Defaults to constants.LOWE_RATIO_THRESHOLD.
         """
-        if stop_rule not in constants.STOP_RULES:
-            raise ValueError(f"Stop rule must be one of {constants.STOP_RULES}.")
         self.agent_id = agent_id
-        self.stop_rule = stop_rule
-        self.stop_threshold = stop_threshold
+        self.stop_threshold = constants.LOWE_RATIO_THRESHOLD if stop_threshold is None else stop_threshold
         self.path = calculate_lawnmower_path(cell_bounds, sweep_axis, constants.AGENT_SPEED * constants.MAX_SEARCH_TIME)
         self.path_index = 0
         self.is_searching = True
@@ -133,8 +131,9 @@ class SearchAgent:
         self.true_position = None
         self.own_estimate = None
         self.memberships = None
+        self.candidates = None
         self.decision_time = None
-        self.centering_residual = None
+        self.feature_offset = None
 
     @property
     def position(self):
@@ -151,26 +150,19 @@ class SearchAgent:
             "descriptor": photo["descriptors"][strongest],
             "response": float(photo["responses"][strongest]),
             "map_xy": photo["map_xy"][strongest],
+            # Where the agent was (true, simulation only) and where the feature is in its photo, taken as map pixels from the photo center.
+            "position": photo["view_center"],
+            "offset": photo["pixel_xy"][strongest] - np.array([VIEW_WIDTH / 2, VIEW_HEIGHT / 2]),
             "lowe_ratio": None,
             "nearest_index": None,
             "time": self.path_index * constants.CAPTURE_PERIOD,
         }
 
-    def score(self, feature):
-        """Rank features for the fallback choice; lower is better."""
-        return feature["lowe_ratio"] if self.stop_rule == "lowe" else -feature["response"]
-
-    def passes(self, feature):
-        """Check the stop rule for a feature."""
-        if self.stop_rule == "lowe":
-            return feature["lowe_ratio"] < self.stop_threshold
-        return feature["response"] > self.stop_threshold
-
     def consider(self, feature):
-        """Remember the best feature so far and stop if the feature passes the stop rule."""
-        if self.best is None or self.score(feature) < self.score(self.best):
+        """Remember the feature with the lowest Lowe ratio so far (for the fallback) and stop if the ratio is below the stop threshold."""
+        if self.best is None or feature["lowe_ratio"] < self.best["lowe_ratio"]:
             self.best = feature
-        if self.passes(feature):
+        if feature["lowe_ratio"] < self.stop_threshold:
             self.is_searching = False
             self.selected = feature
             self.stop_time = feature["time"]
@@ -190,15 +182,15 @@ class SearchAgent:
             self.selected = self.best
             self.stop_time = constants.MAX_SEARCH_TIME
 
-    def recenter(self, terrain_map):
-        """Fly so that the selected feature is under the view center, look again, and take the matched map feature's position as own position.
+    def observe(self, terrain_map):
+        """Stay where the selected feature was seen and take the feature's map position minus its offset in the photo as the own position.
 
-        The flight is emulated by moving the view center to the feature's true map position; a real agent would steer on its image until the
-        feature is centered. In the new photo the feature is re-identified as the keypoint within RECENTER_RADIUS photo pixels of the view center
-        whose descriptor is closest to the selected one; its distance from the view center is the centering residual.
+        The agent matches the descriptor of the selected feature with the map descriptors. The matched map feature lies at the agent's position
+        plus the feature's pixel offset from the photo center, where the offset is taken as map pixels (it ignores the unknown scale, rotation and
+        tilt of the photo, which makes it wrong by a few pixels).
 
         Args:
-            terrain_map (map_matching.TerrainMap): Terrain the agent flies over.
+            terrain_map (map_matching.TerrainMap): Terrain codebook.
 
         Returns:
             bool: False if the agent has no selected feature (it never detected one).
@@ -210,20 +202,11 @@ class SearchAgent:
             lowe_ratios, nearest_indices = terrain_map.match_descriptors(self.selected["descriptor"])
             self.selected["lowe_ratio"], self.selected["nearest_index"] = float(lowe_ratios[0]), int(nearest_indices[0])
 
-        flight_distance = np.linalg.norm(self.selected["map_xy"] - self.position)
-        photo = take_photo(terrain_map.image, self.selected["map_xy"])
-        self.true_position = photo["view_center"]
-        self.decision_time = self.stop_time + flight_distance / constants.AGENT_SPEED + constants.CAPTURE_PERIOD
-
-        if len(photo["responses"]):
-            distances_to_center = np.linalg.norm(photo["pixel_xy"] - np.array([VIEW_WIDTH / 2, VIEW_HEIGHT / 2]), axis = 1)
-            near_center = np.flatnonzero(distances_to_center <= constants.RECENTER_RADIUS)
-            if len(near_center):
-                closest = near_center[np.argmin(np.linalg.norm(photo["descriptors"][near_center] - self.selected["descriptor"], axis = 1))]
-            else:
-                closest = int(np.argmin(distances_to_center))
-            self.centering_residual = float(np.linalg.norm(photo["map_xy"][closest] - self.true_position) * constants.METERS_PER_PIXEL)
-
-        self.own_estimate = terrain_map.keypoints_xy[self.selected["nearest_index"]]
+        self.true_position = self.selected["position"]
+        self.feature_offset = self.selected["offset"]
+        self.decision_time = self.stop_time
+        self.own_estimate = terrain_map.keypoints_xy[self.selected["nearest_index"]] - self.feature_offset
         self.memberships = terrain_map.calculate_memberships(self.selected["descriptor"])
+        # Candidate map features of the feature (fuzzy overlap with the map), used by every vote the agent takes part in.
+        self.candidates = terrain_map.find_candidates(self.memberships)
         return True

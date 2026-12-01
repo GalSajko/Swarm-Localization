@@ -1,3 +1,5 @@
+import functools
+
 import cv2
 import numpy as np
 
@@ -46,6 +48,14 @@ def pixelate_image(original_image, new_size):
 
     return resized_image
 
+@functools.lru_cache(maxsize = 8)
+def _calculate_gradient_grids(width, height):
+    """Coordinates from -1 to 1 along x and y of a photo; they only depend on the photo size, so they are calculated once."""
+    gradient_x, gradient_y = np.meshgrid(np.linspace(-1, 1, width), np.linspace(-1, 1, height))
+    gradient_x.setflags(write = False)
+    gradient_y.setflags(write = False)
+    return gradient_x, gradient_y
+
 def degrade_drone_photo(map_image, view_x0, view_y0, view_size):
     """Take an agent's photo of a map view, with the differences between the satellite map and the drone camera.
 
@@ -90,7 +100,7 @@ def degrade_drone_photo(map_image, view_x0, view_y0, view_size):
     photo = 255.0 * (photo / 255.0) ** np.random.uniform(*PHOTO_GAMMA_RANGE)
     mean = photo.mean()
     photo = (photo - mean) * np.random.uniform(*PHOTO_CONTRAST_RANGE) + mean + np.random.uniform(-PHOTO_BRIGHTNESS_SHIFT, PHOTO_BRIGHTNESS_SHIFT)
-    gradient_x, gradient_y = np.meshgrid(np.linspace(-1, 1, width), np.linspace(-1, 1, height))
+    gradient_x, gradient_y = _calculate_gradient_grids(width, height)
     direction = np.random.uniform(0, 2 * np.pi)
     gradient = np.random.uniform(-PHOTO_ILLUMINATION_GRADIENT, PHOTO_ILLUMINATION_GRADIENT)
     photo *= 1 + gradient * (np.cos(direction) * gradient_x + np.sin(direction) * gradient_y)

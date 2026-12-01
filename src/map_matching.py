@@ -34,13 +34,15 @@ class TerrainMap:
                 raise KeyError(f"Codebook '{codebook_path}' has no descriptors. Rerun src/prepare_image_dataset.py (step 4 adds them).")
             self.keypoints_xy = codebook["keypoints_xy"].astype(np.float64)
             self.descriptors = np.ascontiguousarray(codebook["descriptors"], dtype = np.float32)
-            self.memberships = codebook["memberships"].astype(np.float32)
-            self.centers = codebook["centers"].astype(np.float32)
+            self.memberships = np.ascontiguousarray(codebook["memberships"], dtype = np.float32)
+            self.centers = np.ascontiguousarray(codebook["centers"], dtype = np.float32)
             self.membership_fuzzifier = float(codebook["membership_fuzzifier"])
             self.map_shape = tuple(int(value) for value in codebook["map_shape"])
 
         self.terrain_name = terrain_name
         self.squared_descriptor_norms = np.einsum("ij,ij->i", self.descriptors, self.descriptors)
+        # Reused by find_candidates, so that the (map features x clusters) array of minimums is not allocated for every agent.
+        self._overlap_buffer = np.empty_like(self.memberships)
         image_path = os.path.join(constants.ORIGINAL_IMAGES_DIR, constants.TERRAIN_IMAGE_NAMES[terrain_name])
         self.image = cv2.imread(image_path, cv2.IMREAD_GRAYSCALE)
         if self.image is None:
@@ -62,15 +64,16 @@ class TerrainMap:
 
         for start in range(0, len(descriptors), MATCHING_CHUNK_SIZE):
             chunk = descriptors[start : start + MATCHING_CHUNK_SIZE]
-            squared_distances = np.maximum(
-                self.squared_descriptor_norms[None, :] - 2.0 * chunk @ self.descriptors.T + np.einsum("ij,ij->i", chunk, chunk)[:, None],
-                0.0,
-            )
-            two_nearest = np.argpartition(squared_distances, 1, axis = 1)[:, :2]
-            two_distances = np.take_along_axis(squared_distances, two_nearest, axis = 1)
+            # |x - d|^2 = |d|^2 - 2 x.d + |x|^2. The term |x|^2 is the same for all map features, so the two nearest are found without it and it is
+            # added back for the two distances only. The arrays are modified in place to avoid large temporary arrays.
+            partial_distances = chunk @ self.descriptors.T
+            partial_distances *= -2.0
+            partial_distances += self.squared_descriptor_norms[None, :]
+            two_nearest = np.argpartition(partial_distances, 1, axis = 1)[:, :2]
+            two_distances = np.take_along_axis(partial_distances, two_nearest, axis = 1) + np.einsum("ij,ij->i", chunk, chunk)[:, None]
             order = np.argsort(two_distances, axis = 1)
             two_nearest = np.take_along_axis(two_nearest, order, axis = 1)
-            two_distances = np.sqrt(np.take_along_axis(two_distances, order, axis = 1))
+            two_distances = np.sqrt(np.maximum(np.take_along_axis(two_distances, order, axis = 1), 0.0))
             lowe_ratios[start : start + len(chunk)] = two_distances[:, 0] / np.maximum(two_distances[:, 1], 1e-12)
             nearest_indices[start : start + len(chunk)] = two_nearest[:, 0]
 
@@ -91,6 +94,6 @@ class TerrainMap:
         Returns:
             tuple[numpy.ndarray, numpy.ndarray]: Indices of the candidate map features and their overlaps.
         """
-        overlaps = np.minimum(self.memberships, np.asarray(memberships, dtype = np.float32)[None, :]).sum(axis = 1)
+        overlaps = np.minimum(self.memberships, np.asarray(memberships, dtype = np.float32)[None, :], out = self._overlap_buffer).sum(axis = 1)
         candidate_indices = np.flatnonzero(overlaps > constants.CANDIDATE_OVERLAP_THRESHOLD)
         return candidate_indices, overlaps[candidate_indices].astype(np.float64)

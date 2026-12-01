@@ -1,9 +1,10 @@
 """Swarm pattern vote with fuzzy memberships.
 
-Every agent contributes the memberships of its selected feature, which lies at the agent's position after re-centering, and its position relative
-to a reference agent, measured directly between the agents. Each candidate map feature of an agent votes for the position the reference agent would
-have if that candidate were the agent's true feature. Places where votes of several agents agree within MATCHING_RADIUS are scored by the sum over
-agents of each agent's best overlap there, and the best place is the swarm's estimate of the reference agent's position.
+Every agent contributes the memberships of its selected feature and its position relative to a reference agent, measured directly between the
+agents. The feature lies at the agent's position plus its offset in the agent's photo, so the caller passes the relative position of the feature.
+Each candidate map feature of an agent votes for the position the reference agent would have if that candidate were the agent's true feature.
+Places where votes of several agents agree within MATCHING_RADIUS are scored by the sum over agents of each agent's best overlap there, and the best
+place is the swarm's estimate of the reference agent's position.
 """
 
 import numpy as np
@@ -24,15 +25,18 @@ def select_best_vote_per_agent(vote_indices, vote_agents, vote_weights):
     is_first_of_agent = np.concatenate(([True], vote_agents[order][1:] != vote_agents[order][:-1]))
     return order[is_first_of_agent]
 
-def vote(relative_positions, memberships, terrain_map, matching_radius = None):
+def vote(relative_positions, memberships, terrain_map, matching_radius = None, candidates = None):
     """Find the position of the reference agent on which most agents agree.
 
     Args:
-        relative_positions (numpy.ndarray): Positions of the agents relative to the reference agent (shape (N, 2), map pixels, row 0 is usually the
-            reference itself with (0, 0)).
+        relative_positions (numpy.ndarray): Positions of the agents' features relative to the reference agent (shape (N, 2), map pixels): the
+            position of the agent relative to the reference agent plus the feature's offset in the agent's photo.
         memberships (numpy.ndarray): Memberships of the agents' selected features, shape (N, C).
         terrain_map (map_matching.TerrainMap): Terrain codebook.
         matching_radius (float, optional): Radius in map pixels within which votes agree. Defaults to constants.MATCHING_RADIUS.
+        candidates (list[tuple[numpy.ndarray, numpy.ndarray]], optional): Candidate map feature indices and overlaps of every agent, as returned by
+            terrain_map.find_candidates. They are calculated from the memberships if not given. A swarm that votes in several overlapping
+            subgroups can calculate them once per agent.
 
     Returns:
         dict: 'reference_position' (estimated map position of the reference agent, or None if no agent has a candidate), 'score', and
@@ -41,7 +45,7 @@ def vote(relative_positions, memberships, terrain_map, matching_radius = None):
     matching_radius = constants.MATCHING_RADIUS if matching_radius is None else matching_radius
     vote_positions, vote_agents, vote_weights = [], [], []
     for agent_index, (relative_position, agent_memberships) in enumerate(zip(relative_positions, memberships)):
-        candidate_indices, overlaps = terrain_map.find_candidates(agent_memberships)
+        candidate_indices, overlaps = terrain_map.find_candidates(agent_memberships) if candidates is None else candidates[agent_index]
         if len(candidate_indices):
             vote_positions.append(terrain_map.keypoints_xy[candidate_indices] - relative_position)
             vote_agents.append(np.full(len(candidate_indices), agent_index))
