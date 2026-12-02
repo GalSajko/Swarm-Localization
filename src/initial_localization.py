@@ -12,13 +12,15 @@ range):
 4. Following: a searching agent with leaders in range claims the closest of their suggestions (see the connectivity rule below), flies there by its position relative to the leader
    (measured directly) and checks whether its photo shows the suggested feature at the expected place (SearchAgent.check_target). The target radius is
    the communication range minus the arrival distance and the error of two fixes, so the follower stays the leader's neighbor.
-5. Results: a follower that finds its suggestion has its own estimate and becomes a confirmed leader for its neighbors. A leader is confirmed when
-   LEADER_CONFIRMATIONS of its followers found their suggestions; when as many did not, it is demoted: it does not accept its fix again, searches,
-   and takes suggestions from other leaders in range, and its followers that are still checking search again too. A pending leader that nobody can
-   check any more (no searching neighbor, no follower on the way) but that has a confirmed leader in range does the same without rejecting its fix.
+5. Results: a leader by its own fix is the root of a chain. A follower that finds its suggestion has its own estimate and leads its own neighbors; if
+   the root of its chain is still pending, it is a provisional leader, whose estimate counts only when the root is confirmed. Every found or failed
+   check in the chain counts for the root. The root is confirmed with LEADER_CONFIRMATIONS found checks, together with its whole chain; with as many
+   failed checks it is demoted: it does not accept its fix again, and it, its provisional leaders and their followers search again. A pending root
+   with an independent confirmed neighbor (of the root or of its chain) is decided at once by comparing their estimates with their relative position
+   (within twice MATCHING_RADIUS), and two agreeing pending chains that each have a found check confirm each other.
 6. Consensus: every confirmed leader starts with its own position estimate and averages it with its confirmed neighbors (Metropolis weights) every
    CONSENSUS_PERIOD seconds. The sum of the values does not change, so they converge to the mean of all estimates, the estimated swarm center.
-7. Time limit: at MAX_SEARCH_TIME, a pending leader with a confirmed leader among its neighbors gives its fix up, one without accepts it unconfirmed;
+7. Time limit: at MAX_SEARCH_TIME, a pending leader without a confirmed neighbor accepts its fix unconfirmed;
    the agents without an estimate then take one from a neighbor (its estimate plus their relative position).
 8. End: every agent floods whether it is done; the initial localization ends when every agent has heard that all agents are done (spread_done_states).
 
@@ -28,7 +30,8 @@ suggestion qualifies, it hovers as a relay.
 
 To test how much the checks of the followers matter, the single-agent fixes can be degraded (run_search): a higher Lowe threshold for leaders
 (leader_lowe_threshold; the matcher itself is then more often wrong), or injected wrong fixes (wrong_fix_rate: with this probability a new leader's
-fix uses a random codebook feature that puts it at least constants.WRONG_FIX_METERS from its true position). confirm = False is the reference without
+fix uses a random codebook feature that puts it at least constants.WRONG_FIX_METERS from its true position). The followers' checks can be degraded too:
+false_check_rate (a check reports its suggestion found where the photo does not show it) and missed_check_rate (a check reports it not found). confirm = False is the reference without
 checks: every agent searches until its own fix and uses it unchecked, and the consensus averages all of them. The simulation counts the wrong fixes
 (farther than WRONG_FIX_METERS from the true position), how many of them were removed again, and the agents that end with a wrong estimate.
 """
@@ -146,6 +149,10 @@ def claim_suggestions(agents, terrain_map, time, adjacency):
        anything searches again. A relay that has waited RELAY_WAIT_SECONDS takes its estimate from a confirmed neighbor (its estimate plus their
        relative position) and stays where it is as a derived leader.
 
+    4. A follower that is still on its way may switch to another suggestion of a leader in range if that one is closer by at least
+       constants.FOLLOWER_SWITCH_GAIN_METERS (for example of a leader that appeared after it claimed). It claims like any agent, and its old leader
+       puts the old suggestion back on its list. A follower that has arrived finishes its check.
+
     Only agents that have a suggestion they may take compete for the turn, so a relay without one does not block its neighbors.
     """
     two_hop = adjacency | ((adjacency.astype(np.int64) @ adjacency.astype(np.int64)) > 0)
@@ -153,11 +160,16 @@ def claim_suggestions(agents, terrain_map, time, adjacency):
         if agent.role == RELAY and len(find_link_components(agent, agents, two_hop)) <= 1:
             agent.role, agent.relay_since = SEARCHING, None
     allowed_offers = {}
+    switch_gain = constants.FOLLOWER_SWITCH_GAIN_METERS / constants.METERS_PER_PIXEL
     for agent in agents:
-        if agent.role not in (SEARCHING, RELAY):
+        is_switching = agent.role == FOLLOWER and agent.is_moving
+        if agent.role not in (SEARCHING, RELAY) and not is_switching:
             continue
         offers = [(leader, suggestion) for leader in agents if leader.role == LEADER and adjacency[agent.agent_id, leader.agent_id]
                   for suggestion in leader.suggestions]
+        if is_switching:
+            remaining = np.linalg.norm(agent.target_xy - agent.believed_position())
+            offers = [offer for offer in offers if np.linalg.norm(suggestion_place(*offer, terrain_map) - agent.position) <= remaining - switch_gain]
         if not offers:
             continue
         components = find_link_components(agent, agents, two_hop)
@@ -165,7 +177,7 @@ def claim_suggestions(agents, terrain_map, time, adjacency):
                    if keeps_connectivity(agent, suggestion_place(leader, suggestion, terrain_map), components)]
         if allowed:
             allowed_offers[agent.agent_id] = allowed
-        else:
+        elif not is_switching:
             agent.become_relay(time)
     for agent_id, allowed in allowed_offers.items():
         if any(other_id < agent_id and two_hop[agent_id, other_id] for other_id in allowed_offers):
@@ -173,6 +185,8 @@ def claim_suggestions(agents, terrain_map, time, adjacency):
         agent = agents[agent_id]
         leader, suggestion = min(allowed, key = lambda offer: np.linalg.norm(suggestion_place(*offer, terrain_map) - agent.position))
         leader.suggestions.remove(suggestion)
+        if agent.role == FOLLOWER:
+            agent.leader.suggestions.append(agent.target)
         agent.relay_since = None
         agent.follow(leader, suggestion, terrain_map, time)
     for agent in agents:
@@ -182,36 +196,115 @@ def claim_suggestions(agents, terrain_map, time, adjacency):
         if sources:
             source = min(sources, key = lambda other: np.linalg.norm(other.position - agent.position))
             agent.estimate = source.estimate + (agent.position - source.position)
-            agent.lead_confirmed(time)
+            agent.lead_confirmed(time, source.origin)
             agent.is_derived = True
 
 def is_wrong(agent):
     """Whether an agent's estimate is farther than constants.WRONG_FIX_METERS from its true position (simulation only, for the evaluation)."""
     return bool(np.linalg.norm(agent.estimate - agent.position) * constants.METERS_PER_PIXEL > constants.WRONG_FIX_METERS)
 
-def decide(agents, required, counts):
-    """Confirm the pending leaders that enough of their followers confirmed, and demote those with as many failures (their followers that are still
-    on their way or checking search again). A pending leader that nobody can check (no searching neighbor and no follower of its own on the way; a relay
-    does not count, because it holds a link and may not be able to leave) but
-    that has a confirmed leader in range gives its fix up without rejecting it and takes suggestions like a searching agent. counts['wrong_removed']
-    counts the wrong fixes that are given up (simulation only)."""
-    for leader in agents:
-        if leader.role != LEADER or leader.is_confirmed:
+def confirm_leader(leader, unconfirmed = False):
+    """A leader's estimate is confirmed: it joins the consensus with it."""
+    leader.is_confirmed = True
+    leader.is_unconfirmed = unconfirmed
+    leader.consensus_value = leader.estimate.copy()
+
+def is_root(agent):
+    """A pending root: a leader by its own fix that is not confirmed yet."""
+    return agent.role == LEADER and not agent.is_confirmed and agent.fix_index is not None
+
+def chain_members(root, agents):
+    """The provisional leaders of a root's chain: followers (and their followers) that found their suggestions while the root is pending."""
+    return [agent for agent in agents if agent is not root and agent.role == LEADER and not agent.is_confirmed and agent.origin == root.agent_id]
+
+def confirm_chain(root, agents, unconfirmed = False):
+    """The root's fix is confirmed: the root and every provisional leader of its chain join the consensus (the message travels down the chain)."""
+    for agent in [root] + chain_members(root, agents):
+        confirm_leader(agent, unconfirmed)
+
+def demote_chain(root, agents, counts):
+    """The root's fix is rejected: the root (which does not accept the fix again), the provisional leaders of its chain (whose estimates were made in
+    its wrong frame) and the followers of all of them that are on their way or checking search again."""
+    members = chain_members(root, agents)
+    chain = [root] + members
+    for follower in agents:
+        if follower.role == FOLLOWER and follower.leader in chain:
+            follower.release()
+    for member in members:
+        member.release()
+    counts["wrong_removed"] += is_wrong(root)
+    root.release()
+
+def agree(first, second):
+    """Whether the difference of two agents' estimates equals their relative position (measured directly) within twice constants.MATCHING_RADIUS, the
+    error of two fixes."""
+    return bool(np.linalg.norm((first.estimate - second.estimate) - (first.position - second.position)) <= 2.0 * constants.MATCHING_RADIUS)
+
+def compare_with_confirmed_neighbor(root, agents, counts):
+    """Decide a pending root's chain by the nearest independent confirmed neighbor of the root or of a provisional leader of its chain: confirmed (by its
+    own feature, or derived from a confirmed neighbor, whose estimate is as good through the measured relative position), not unconfirmed, and of
+    another origin (SearchAgent.origin; the chain's own agents only repeat the root's fix). If their
+    estimates agree (agree), the root's fix is confirmed; if not, it is wrong (the neighbor's estimate has been checked) and the chain is demoted.
+
+    Returns:
+        bool: True if the chain was decided (it has such a neighbor).
+    """
+    pairs = [(member, other) for member in [root] + chain_members(root, agents) for other in agents
+             if other.role == LEADER and other.is_confirmed and not other.is_unconfirmed and other.origin != root.agent_id
+             and are_neighbors(member, other)]
+    if not pairs:
+        return False
+    member, neighbor = min(pairs, key = lambda pair: np.linalg.norm(pair[0].position - pair[1].position))
+    if agree(member, neighbor):
+        confirm_chain(root, agents)
+    else:
+        demote_chain(root, agents, counts)
+    return True
+
+def confirm_agreeing_chains(root, agents):
+    """Two pending chains whose roots have each been confirmed by at least one found check, and whose agents (root or provisional) are neighbors and
+    agree (agree), confirm each other: two independent chains that agree are as strong as a second check. Chains that disagree wait for more checks.
+
+    Returns:
+        bool: True if the root's chain was confirmed.
+    """
+    if root.confirmations < 1:
+        return False
+    chain = [root] + chain_members(root, agents)
+    for other_root in agents:
+        if other_root is root or not is_root(other_root) or other_root.confirmations < 1:
             continue
-        followers = [agent for agent in agents if agent.role == FOLLOWER and agent.leader is leader]
-        if leader.confirmations >= required:
-            leader.is_confirmed = True
-            leader.is_unconfirmed = required == 0
-            leader.consensus_value = leader.estimate.copy()
-        elif leader.failures >= required:
-            for follower in followers:
-                follower.release()
-            counts["wrong_removed"] += is_wrong(leader)
-            leader.release()
-        elif not followers and not any(agent.role == SEARCHING and are_neighbors(agent, leader) for agent in agents) and any(
-                agent.role == LEADER and agent.is_confirmed and are_neighbors(agent, leader) for agent in agents):
-            counts["wrong_removed"] += is_wrong(leader)
-            leader.release(reject_fix = False)
+        for member in chain:
+            for other in [other_root] + chain_members(other_root, agents):
+                if are_neighbors(member, other) and agree(member, other):
+                    confirm_chain(root, agents)
+                    confirm_chain(other_root, agents)
+                    return True
+    return False
+
+def decide(agents, required, counts):
+    """Decide the pending roots and their chains (option of provisional estimates: a follower's found check makes it a provisional leader, which counts
+    only when the root of its chain is confirmed). Every found or failed check anywhere in the chain counts for the root. A root is confirmed with
+    `required` found checks and demoted (with its chain) with as many failed ones; otherwise it is decided at once by an independent confirmed
+    neighbor (compare_with_confirmed_neighbor), or confirmed together with an agreeing pending chain (confirm_agreeing_chains). A root without a chain
+    that nobody can check any more (no searching neighbor, no follower on the way; a relay does not count, because it holds a link) but that has a
+    confirmed neighbor gives its fix up without rejecting it and takes a suggestion. counts['wrong_removed'] counts the wrong fixes that are rejected
+    (simulation only)."""
+    for root in list(agents):
+        if not is_root(root):
+            continue
+        if root.confirmations >= required:
+            confirm_chain(root, agents, unconfirmed = required == 0)
+        elif root.failures >= required:
+            demote_chain(root, agents, counts)
+        elif not compare_with_confirmed_neighbor(root, agents, counts) and not confirm_agreeing_chains(root, agents):
+            members = chain_members(root, agents)
+            chain = [root] + members
+            has_follower = any(agent.role == FOLLOWER and agent.leader in chain for agent in agents)
+            has_checker = any(agent.role == SEARCHING and are_neighbors(agent, member) for agent in agents for member in chain)
+            has_confirmed = any(agent.role == LEADER and agent.is_confirmed and are_neighbors(agent, root) for agent in agents if agent is not root)
+            if not members and not has_follower and not has_checker and has_confirmed:
+                root.release(reject_fix = False)
 
 def run_consensus(agents, done_counts):
     """One iteration of the average consensus of the confirmed leaders with their confirmed neighbors (Metropolis weights).
@@ -235,19 +328,13 @@ def run_consensus(agents, done_counts):
         agent.consensus_value = value
         done_counts[agent.agent_id] = done_counts.get(agent.agent_id, 0) + 1 if gap < tolerance else 0
 
-def finish_at_time_limit(agents, time):
-    """At the time limit, decided locally: a pending leader with a confirmed leader among its neighbors gives its unchecked fix up; one without accepts
-    it unconfirmed. Then every agent without an estimate that is connected to an agent with one takes the estimate of a neighbor plus their relative
-    position, hop by hop, and joins the consensus."""
-    confirmed = [agent for agent in agents if agent.role == LEADER and agent.is_confirmed]
-    for agent in agents:
-        if agent.role != LEADER or agent.is_confirmed:
-            continue
-        if any(are_neighbors(agent, other) for other in confirmed):
-            agent.release(reject_fix = False)
-        else:
-            agent.is_confirmed = agent.is_unconfirmed = True
-            agent.consensus_value = agent.estimate.copy()
+def finish_at_time_limit(agents, time, counts):
+    """At the time limit, decided locally: a pending root with an independent confirmed neighbor (of the root or of its chain) is decided by the
+    comparison (compare_with_confirmed_neighbor), one without accepts its fix unconfirmed together with its chain. Then every agent without an estimate that is connected to an agent with
+    one takes the estimate of a neighbor plus their relative position, hop by hop, and joins the consensus."""
+    for root in list(agents):
+        if is_root(root) and not compare_with_confirmed_neighbor(root, agents, counts):
+            confirm_chain(root, agents, unconfirmed = True)
     adjacency = swarm_placement.calculate_adjacency(np.array([agent.position for agent in agents]))
     frontier = [agent for agent in agents if agent.consensus_value is not None]
     while frontier:
@@ -259,7 +346,7 @@ def finish_at_time_limit(agents, time):
                     continue
                 neighbor.release()
                 neighbor.estimate = source.estimate + (neighbor.position - source.position)
-                neighbor.lead_confirmed(time)
+                neighbor.lead_confirmed(time, source.origin)
                 neighbor.is_derived = True
                 next_frontier.append(neighbor)
         frontier = next_frontier
@@ -289,7 +376,8 @@ def draw_wrong_fix(agent, feature, terrain_map, fault_generator):
         if np.linalg.norm(terrain_map.keypoints_xy[codebook_index] - feature["offset"] - agent.position) > minimum:
             return codebook_index
 
-def run_search(agents, terrain_map, random_generator, on_step = None, leader_lowe_threshold = None, wrong_fix_rate = 0.0, confirm = True):
+def run_search(agents, terrain_map, random_generator, on_step = None, leader_lowe_threshold = None, wrong_fix_rate = 0.0, confirm = True,
+               false_check_rate = 0.0, missed_check_rate = 0.0):
     """Run the initial localization in synchronized steps of constants.CAPTURE_PERIOD seconds until every agent has an estimate and the consensus has
     converged (see the module docstring).
 
@@ -310,16 +398,23 @@ def run_search(agents, terrain_map, random_generator, on_step = None, leader_low
         wrong_fix_rate (float, optional): Probability that a new leader's fix is replaced by a wrong one (draw_wrong_fix). Defaults to 0.
         confirm (bool, optional): False accepts every fix at once without checks and publishes no suggestions, so every agent searches for its own
             fix. Defaults to True.
+        false_check_rate (float, optional): Probability that a follower's check reports its suggestion found even where its photo does not show it.
+            The follower then takes its believed position (in its leader's frame) as its estimate, as after a real false match. Defaults to 0.
+        missed_check_rate (float, optional): Probability that a follower's check reports its suggestion not found, whatever its photos show.
+            Defaults to 0. Both are drawn once per check, when the follower arrives at its suggestion.
 
     Returns:
         dict: 'duration' (seconds until every agent decided to end), 'leaders' (number of times an agent became a leader by its own fix), 'demoted' (how
             many of them were demoted), 'timed_out' (True if the time limit was reached), 'wrong_leaders' (leader fixes farther than
-            WRONG_FIX_METERS from the true position) and 'wrong_removed' (how many of them were given up again).
+            WRONG_FIX_METERS from the true position), 'wrong_removed' (how many of them were rejected again), 'false_checks' and 'missed_checks'
+            (checks whose result an injected fault changed).
     """
     leader_lowe_threshold = constants.LOWE_RATIO_THRESHOLD if leader_lowe_threshold is None else leader_lowe_threshold
     # The injected faults have their own random generator, so that the velocity noise is the same with and without them.
     fault_generator = np.random.default_rng(int(random_generator.integers(2 ** 62)))
-    counts = {"wrong_leaders": 0, "wrong_removed": 0}
+    counts = {"wrong_leaders": 0, "wrong_removed": 0, "false_checks": 0, "missed_checks": 0}
+    # The injected fault of every follower's current check: None, "false" or "missed" ("missed and changed" once it has hidden a found suggestion).
+    check_faults = {}
     velocity_noise = constants.VELOCITY_NOISE_METERS_PER_SECOND / constants.METERS_PER_PIXEL
     no_wind = np.zeros(2)
     required = min(constants.LEADER_CONFIRMATIONS, len(agents) - 1) if confirm else 0
@@ -356,22 +451,42 @@ def run_search(agents, terrain_map, random_generator, on_step = None, leader_low
             if agent.photos_left == 0:
                 if np.linalg.norm(agent.target_xy - agent.believed_position()) <= arrival:
                     agent.photos_left = constants.CONFIRMATION_PHOTOS
+                    check_faults[agent.agent_id] = None
+                    if false_check_rate + missed_check_rate > 0.0:
+                        draw = fault_generator.random()
+                        check_faults[agent.agent_id] = "missed" if draw < missed_check_rate else "false" if draw < missed_check_rate + false_check_rate else None
                 elif time - agent.target_time > constants.FOLLOW_TIME_LIMIT_SECONDS:
                     agent.release()
                     continue
             if agent.photos_left > 0:
                 leader = agent.leader
-                if agent.check_target(terrain_map):
-                    leader.confirmations += 1
-                    agent.lead_confirmed(time)
+                found = agent.check_target(terrain_map)
+                fault = check_faults.get(agent.agent_id)
+                if fault in ("missed", "missed and changed") and found:
+                    found, agent.estimate, agent.feature_xy = False, None, None
+                    if fault == "missed":
+                        counts["missed_checks"] += 1
+                        check_faults[agent.agent_id] = "missed and changed"
+                elif fault == "false" and not found:
+                    found, agent.estimate, agent.feature_xy = True, agent.believed_position(), None
+                    counts["false_checks"] += 1
+                root = agents[leader.origin] if leader.origin is not None else None
+                root = root if root is not None and is_root(root) else None
+                if found:
+                    if root is None:
+                        agent.lead_confirmed(time, leader.origin)
+                    else:
+                        root.confirmations += 1
+                        agent.lead_provisional(time, leader.origin)
                 elif agent.photos_left == 0:
-                    leader.failures += 1
+                    if root is not None:
+                        root.failures += 1
                     agent.release()
 
         decide(agents, required, counts)
         if not timed_out and time + constants.CAPTURE_PERIOD > constants.MAX_SEARCH_TIME:
             timed_out = True
-            finish_at_time_limit(agents, time)
+            finish_at_time_limit(agents, time, counts)
         if not timed_out and confirm:
             for leader in agents:
                 if leader.role == LEADER:
@@ -421,7 +536,7 @@ def run_search(agents, terrain_map, random_generator, on_step = None, leader_low
             agent.track.append(agent.position.copy())
 
 def localize_at_start(terrain_map, drop_point, random_generator, swarm_size = None, on_search_step = None, leader_lowe_threshold = None,
-                      wrong_fix_rate = 0.0, confirm = True):
+                      wrong_fix_rate = 0.0, confirm = True, false_check_rate = 0.0, missed_check_rate = 0.0):
     """Localize the swarm at A: drop, search, leaders confirmed by their followers, and the average consensus of the confirmed estimates (see the
     module docstring).
 
@@ -432,7 +547,8 @@ def localize_at_start(terrain_map, drop_point, random_generator, swarm_size = No
         drop_point (numpy.ndarray): A, where the agents are dropped (x, y) in map pixels.
         swarm_size (int, optional): Number of agents. Defaults to constants.NUMBER_OF_AGENTS_ON_PATH.
         on_search_step (callable, optional): Called with the agents after every step (used by the visualization).
-        leader_lowe_threshold, wrong_fix_rate, confirm: Degradation of the single-agent fixes and the reference without checks (run_search).
+        leader_lowe_threshold, wrong_fix_rate, confirm, false_check_rate, missed_check_rate: Degradation of the single-agent fixes and of the
+            followers' checks, and the reference without checks (run_search).
 
     Returns:
         dict: 'positions' (true positions of the agents at the end (N, 2), where the flight starts; simulation only), 'estimates' and
@@ -440,12 +556,14 @@ def localize_at_start(terrain_map, drop_point, random_generator, swarm_size = No
             of the consensus values, None if no agent has an estimate; for the evaluation and the display), 'true_center' (the true center of the
             agents with an estimate, which it estimates; simulation only), 'duration' (seconds until every agent decided to end), 'search_agents' (the agents), 'leaders' (times an agent became a leader by its own fix), 'demoted' (leaders that
             were demoted), 'timed_out', 'unconfirmed' (True if an estimate rests on a leader accepted without confirmation), 'wrong_leaders' and
-            'wrong_removed' (wrong leader fixes and how many were given up again, run_search) and 'wrong_estimates' (agents whose final estimate is
+            'wrong_removed' (wrong leader fixes and how many were rejected again, run_search), 'false_checks' and 'missed_checks' (checks changed by
+            an injected fault, run_search) and 'wrong_estimates' (agents whose final estimate is
             farther than constants.WRONG_FIX_METERS from their true position; simulation only).
     """
     number_of_agents = constants.NUMBER_OF_AGENTS_ON_PATH if swarm_size is None else swarm_size
     agents = create_search_agents(number_of_agents, random_generator, drop_point)
-    search = run_search(agents, terrain_map, random_generator, on_search_step, leader_lowe_threshold, wrong_fix_rate, confirm)
+    search = run_search(agents, terrain_map, random_generator, on_search_step, leader_lowe_threshold, wrong_fix_rate, confirm, false_check_rate,
+                        missed_check_rate)
     positions = np.array([agent.position for agent in agents], dtype = np.float64)
     members = [agent for agent in agents if agent.consensus_value is not None]
     estimated_center = true_center = None
@@ -457,4 +575,5 @@ def localize_at_start(terrain_map, drop_point, random_generator, swarm_size = No
             "center_estimates": [None if agent.consensus_value is None else agent.consensus_value.copy() for agent in agents],
             "search_agents": agents, "leaders": search["leaders"], "demoted": search["demoted"], "timed_out": search["timed_out"],
             "unconfirmed": any(agent.is_unconfirmed for agent in agents), "wrong_leaders": search["wrong_leaders"],
-            "wrong_removed": search["wrong_removed"], "wrong_estimates": sum(agent.estimate is not None and is_wrong(agent) for agent in agents)}
+            "wrong_removed": search["wrong_removed"], "false_checks": search["false_checks"], "missed_checks": search["missed_checks"],
+            "wrong_estimates": sum(agent.estimate is not None and is_wrong(agent) for agent in agents)}

@@ -45,10 +45,12 @@ METERS_PER_PIXEL = 2.0
 # (initial_localization.TARGET_RADIUS_PIXELS), so that a follower checking a suggestion is still the leader's neighbor. A searching agent with leaders
 # in range takes the closest suggestion, flies there (steering directly towards it by its position relative to the leader) and, once it is within
 # TARGET_ARRIVAL_METERS, hovers and takes up to CONFIRMATION_PHOTOS photos to find it; a suggestion not reached within FOLLOW_TIME_LIMIT_SECONDS is
-# given up without counting as a failure. A follower that finds its suggestion becomes a confirmed leader for its neighbors. A leader is confirmed when
-# LEADER_CONFIRMATIONS of its followers found their suggestions (all other agents, if the swarm is smaller) and demoted to searching when as many did
-# not. The confirmed leaders average their estimates every CONSENSUS_PERIOD seconds until all neighbors' values are within CONSENSUS_TOLERANCE_METERS
-# for CONSENSUS_DONE_CYCLES consecutive iterations. At MAX_SEARCH_TIME the agents without an own estimate take one from a neighbor.
+# given up without counting as a failure. A follower that finds its suggestion leads its own neighbors, provisionally while the root of its chain (the
+# leader whose own fix its estimate descends from) is pending. Every found or failed check in a chain counts for its root: LEADER_CONFIRMATIONS found
+# checks confirm the root with its chain (all other agents, if the swarm is smaller), as many failed ones demote them; a chain with a confirmed
+# neighbor of another chain is decided at once by comparing their estimates with their relative position (within twice MATCHING_RADIUS). The confirmed
+# leaders average their estimates every CONSENSUS_PERIOD seconds until all neighbors' values are within CONSENSUS_TOLERANCE_METERS for
+# CONSENSUS_DONE_CYCLES consecutive iterations. At MAX_SEARCH_TIME the agents without an own estimate take one from a neighbor.
 DROP_RADIUS_METERS = 450.0
 # Pixels per simulation second (17 m/s), seconds between photos, and the time limit of the search.
 AGENT_SPEED = 8.5
@@ -69,6 +71,9 @@ CONNECTIVITY_MARGIN_METERS = 60.0
 # A relay (an agent that holds a link and may not take any suggestion) that has waited this long takes its estimate from a confirmed neighbor (its
 # estimate plus their relative position) and stays where it is.
 RELAY_WAIT_SECONDS = 20.0
+# A follower on its way to its suggestion switches to a suggestion of a leader in range that is closer by at least this distance
+# (initial_localization.claim_suggestions); the old leader gets its suggestion back.
+FOLLOWER_SWITCH_GAIN_METERS = 100.0
 # Termination: the agents flood whether they are done; agents that never hear that all are done (parts that cannot reach each other) end
 # TERMINATION_TIMEOUT_SECONDS after MAX_SEARCH_TIME.
 TERMINATION_TIMEOUT_SECONDS = 30.0

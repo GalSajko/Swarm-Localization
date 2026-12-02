@@ -48,7 +48,7 @@ from search_agent import take_photo, VIEW_HEIGHT, VIEW_WIDTH, SEARCHING, LEADER,
 FLIGHT_SUMMARY_HEADER = [
     "experiment_name", "trial_index", "terrain", "seed", "observations", "swarm_size", "path_length_m",
     "initial_localization_ok", "initial_error_m", "initial_localization_time_s", "initial_leaders", "initial_demoted_leaders",
-    "initial_unconfirmed", "initial_wrong_leaders", "initial_wrong_removed", "initial_wrong_estimates",
+    "initial_unconfirmed", "initial_wrong_leaders", "initial_wrong_removed", "initial_false_checks", "initial_missed_checks", "initial_wrong_estimates",
     "arrived", "flight_time_s", "nominal_flight_time_s", "final_error_to_b_m", "max_cross_track_error_m", "mean_cross_track_error_m",
     "steps", "observation_steps", "steps_with_estimate", "estimate_error_median_m", "estimate_error_p90_m", "wrong_estimates_over_100m", "mean_informed_agents",
     "longest_time_without_estimate_s", "median_position_estimate_error_m", "min_agent_distance_m", "median_swarm_radius_m", "max_swarm_radius_m", "disconnected_steps",
@@ -348,7 +348,7 @@ def run_flight_trial(terrain_map, seed, use_observations = True, record_steps = 
 
     Args:
         initial_options (dict, optional): Degradation of the single-agent fixes of the initial localization and the reference without checks
-            ('leader_lowe_threshold', 'wrong_fix_rate', 'confirm'; initial_localization.run_search).
+            ('leader_lowe_threshold', 'wrong_fix_rate', 'confirm', 'false_check_rate', 'missed_check_rate'; initial_localization.run_search).
 
     Returns:
         tuple[list, list[list]]: Trial summary row (without experiment name, trial index and terrain) and step rows (without experiment name, trial
@@ -366,7 +366,7 @@ def run_flight_trial(terrain_map, seed, use_observations = True, record_steps = 
     initial_error = float(np.linalg.norm(initial["estimated_center"] - initial["true_center"]) * constants.METERS_PER_PIXEL) if initial_ok else np.nan
     row_start = [seed, use_observations, swarm_size, path_length * constants.METERS_PER_PIXEL, initial_ok, initial_error,
                  initial["duration"], initial["leaders"], initial["demoted"], initial["unconfirmed"], initial["wrong_leaders"], initial["wrong_removed"],
-                 initial["wrong_estimates"]]
+                 initial["false_checks"], initial["missed_checks"], initial["wrong_estimates"]]
     if not initial_ok:
         return row_start + [False] + [np.nan] * 22, []
 
@@ -474,7 +474,7 @@ class FlightView:
 
     # Every agent has its own color (agent_color); its role in the initial localization is the letter after its id: searching, pending leader,
     # confirmed leader, follower, estimate derived at the time limit.
-    ROLE_LETTERS = {"searching": "S", "pending": "P", "confirmed": "L", "follower": "F", "relay": "R", "derived": "D"}
+    ROLE_LETTERS = {"searching": "S", "pending": "P", "provisional": "V", "confirmed": "L", "follower": "F", "relay": "R", "derived": "D"}
     TRUE_COLOR = (0, 255, 0)
     CONSENSUS_COLOR = (255, 0, 255)
 
@@ -555,7 +555,7 @@ class FlightView:
             if agent.is_derived:
                 kind = "derived"
             elif agent.role == LEADER:
-                kind = "confirmed" if agent.is_confirmed else "pending"
+                kind = "confirmed" if agent.is_confirmed else "pending" if agent.fix_index is not None else "provisional"
             else:
                 kind = agent.role
             snapshot.append({
@@ -606,12 +606,13 @@ class FlightView:
         image = self.background.copy()
         self.draw_path(image)
         self.draw_search_agents(image, agents, snapshot)
-        counts = {kind: sum(state["kind"] == kind for state in snapshot) for kind in ("searching", "pending", "follower", "confirmed", "relay")}
+        counts = {kind: sum(state["kind"] == kind for state in snapshot) for kind in ("searching", "pending", "provisional", "follower", "confirmed", "relay")}
         self.draw_text(image, [
             f"{terrain_name}   initial localization at A   t = {step * constants.CAPTURE_PERIOD:.1f} s",
-            f"searching: {counts['searching']}  leaders: {counts['pending']} pending, {counts['confirmed']} confirmed  followers: {counts['follower']}"
+            f"searching: {counts['searching']}  leaders: {counts['pending']} pending, {counts['provisional']} provisional, {counts['confirmed']} confirmed"
+            f"  followers: {counts['follower']}"
             f"  relays: {counts['relay']}",
-            "own color per agent; label: id and role (S searching, P pending leader,",
+            "own color per agent; label: id and role (S searching, P pending leader, V provisional,",
             "L confirmed leader with bold view, F follower, R relay, D derived)",
             "small circles: open suggestions in the leader's color",
             "line: follower -> its suggestion, diamond: feature of the estimate",
@@ -639,6 +640,7 @@ class FlightView:
             f"{initial['leaders']} leaders by their own fix, {initial['demoted']} demoted",
             f"wrong fixes (> {constants.WRONG_FIX_METERS:.0f} m, simulation only): {initial['wrong_leaders']} made, {initial['wrong_removed']} removed, "
             f"{initial['wrong_estimates']} agents end wrong",
+            f"injected check faults: {initial['false_checks']} false, {initial['missed_checks']} missed",
             "bold orange: estimated swarm center (consensus)",
             "green circle: true center",
             "any key starts the flight, q quits",
@@ -794,6 +796,8 @@ if __name__ == "__main__":
     parser.add_argument("--lowe_threshold", type = float, default = constants.FLIGHT_LOWE_RATIO_THRESHOLD, help = f"Lowe ratio below which an agent is informed (default {constants.FLIGHT_LOWE_RATIO_THRESHOLD}).")
     parser.add_argument("--leader_lowe_threshold", type = float, default = constants.LOWE_RATIO_THRESHOLD, help = f"Initial localization: Lowe ratio below which a searching agent becomes a leader (default {constants.LOWE_RATIO_THRESHOLD}); higher values make the single-agent fixes less reliable.")
     parser.add_argument("--wrong_fix_rate", type = float, default = 0.0, help = "Initial localization: probability that a new leader's fix is replaced by a wrong one, at least 100 m off (default 0).")
+    parser.add_argument("--false_check_rate", type = float, default = 0.0, help = "Initial localization: probability that a follower's check reports its suggestion found where its photo does not show it (default 0).")
+    parser.add_argument("--missed_check_rate", type = float, default = 0.0, help = "Initial localization: probability that a follower's check reports its suggestion not found, whatever its photos show (default 0).")
     parser.add_argument("--no_confirmation", action = "store_true", help = "Initial localization reference: every agent searches until its own fix and uses it without checks by its neighbors.")
     parser.add_argument("--no_observations", action = "store_true", help = "Reference: no observation during the flight; the swarm keeps its initial heading towards B for the nominal duration.")
     parser.add_argument("--log_steps", action = "store_true", help = "Also write flight_steps.csv, one row per step.")
@@ -803,10 +807,14 @@ if __name__ == "__main__":
     arguments = parser.parse_args()
     if arguments.swarm_size < 1:
         parser.error("--swarm_size must be at least 1.")
-    if not 0.0 <= arguments.wrong_fix_rate <= 1.0:
-        parser.error("--wrong_fix_rate must be between 0 and 1.")
+    for name in ("wrong_fix_rate", "false_check_rate", "missed_check_rate"):
+        if not 0.0 <= getattr(arguments, name) <= 1.0:
+            parser.error(f"--{name} must be between 0 and 1.")
+    if arguments.false_check_rate + arguments.missed_check_rate > 1.0:
+        parser.error("--false_check_rate and --missed_check_rate must not add up to more than 1.")
     initial_options = {"leader_lowe_threshold": arguments.leader_lowe_threshold, "wrong_fix_rate": arguments.wrong_fix_rate,
-                       "confirm": not arguments.no_confirmation}
+                       "confirm": not arguments.no_confirmation, "false_check_rate": arguments.false_check_rate,
+                       "missed_check_rate": arguments.missed_check_rate}
 
     if arguments.visualize:
         visualize_flight(arguments.terrains[0], arguments.seed, arguments.speedup, not arguments.no_observations, arguments.save_image,

@@ -88,6 +88,10 @@ class SearchAgent:
         # is_unconfirmed marks a leader accepted without confirmation (a swarm of one agent, or at the time limit).
         self.is_confirmed = False
         self.is_unconfirmed = False
+        # The id of the leader whose own fix the agent's estimate descends from: itself for a leader by its own fix, its leader's origin for a follower
+        # that found its suggestion, the source's origin for a derived estimate. A pending leader compares its fix only with confirmed neighbors of
+        # another origin, whose estimates are independent of it.
+        self.origin = None
         # A leader's own fix (codebook feature and Lowe ratio; None for a leader that was a follower), and the fixes it rejected.
         self.fix_index = None
         self.lowe_ratio = None
@@ -143,6 +147,7 @@ class SearchAgent:
         self.estimate = terrain_map.keypoints_xy[codebook_index] - feature["offset"]
         self.feature_xy = feature["map_xy"]
         self.fix_index = codebook_index
+        self.origin = self.agent_id
         self.lowe_ratio = lowe_ratio
         self.stop_time = time
 
@@ -190,8 +195,24 @@ class SearchAgent:
             self.role = RELAY
             self.relay_since = time
 
-    def lead_confirmed(self, time):
-        """A follower that found its suggestion leads its own neighbors as a confirmed leader and joins the consensus."""
+    def lead_provisional(self, time, origin):
+        """A follower that found its suggestion while its root (the leader whose own fix its estimate descends from) is still pending: it leads its own
+        neighbors (publishes suggestions), but its estimate joins the consensus only when the root is confirmed, and is dropped if the root is
+        demoted (initial_localization.confirm_chain, demote_chain)."""
+        self.origin = origin
+        self.relay_since = None
+        self.role = LEADER
+        self.is_confirmed = False
+        self.leader = None
+        self.target = None
+        self.target_xy = None
+        self.photos_left = 0
+        self.stop_time = time
+
+    def lead_confirmed(self, time, origin):
+        """A follower that found its suggestion (or an agent that derived its estimate from a neighbor) leads its own neighbors as a confirmed leader
+        and joins the consensus. origin: see SearchAgent.origin."""
+        self.origin = origin
         self.relay_since = None
         self.role = LEADER
         self.is_confirmed = True
@@ -203,12 +224,13 @@ class SearchAgent:
         self.stop_time = time
 
     def release(self, reject_fix = True):
-        """Search again: a leader whose suggestions were not confirmed, or a follower whose suggestion was not found or not reached, or whose
-        leader was not confirmed. A demoted leader remembers its fix and does not accept it again (reject_fix False: a pending leader that nobody
-        could check gives its fix up without rejecting it)."""
+        """Search again: a demoted leader, or a follower whose suggestion was not found or not reached, or whose leader was demoted. A demoted leader
+        remembers its fix and does not accept it again (reject_fix False: a pending leader that nobody can check gives its fix up without rejecting
+        it)."""
         if self.role == LEADER and self.fix_index is not None and reject_fix:
             self.rejected_fixes.add(self.fix_index)
         self.role = SEARCHING
+        self.origin = None
         self.estimate = None
         self.feature_xy = None
         self.fix_index = None
