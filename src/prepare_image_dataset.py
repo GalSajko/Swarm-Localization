@@ -11,6 +11,9 @@ are missing or if --train is given.
 fuzzy memberships and save them with the feature locations, descriptors and the centers in 'codebooks/fcm_codebook_<terrain>.npz'. This step is
 fast and always runs, so the membership fuzzifier (--membership_m) and the window step (--window_steps) can be changed without repeating steps 1
 to 3.
+5. Photograph every codebook feature with the simulated drone camera and save its expected Lowe ratio and match rate in
+'codebooks/map_distinctiveness_<terrain>.npz' (feature_distinctiveness.py). This runs only if they are missing, if they do not belong to the saved
+codebook features, or if --distinctiveness is given.
 """
 
 import argparse
@@ -20,8 +23,10 @@ import os
 from scipy.cluster.vq import kmeans
 
 import constants
+import feature_distinctiveness
 import feature_repeatability
 import fuzzy_clustering
+import map_matching
 import utils
 
 #region DATASET PREPARATION
@@ -218,6 +223,37 @@ def calculate_and_save_repeat_counts(terrain_name, image, map_features):
 
     return repeat_counts
 
+def get_terrain_distinctiveness_path(terrain_name):
+    return os.path.join(constants.CODEBOOKS_DIR, f"map_distinctiveness_{terrain_name}.npz")
+
+def load_distinctiveness(terrain_name, keypoints_xy):
+    """Load the saved expected Lowe ratios and match rates of the codebook features, or return None if they are missing or do not belong to the
+    given codebook features and the current number of photos."""
+    distinctiveness_path = get_terrain_distinctiveness_path(terrain_name)
+    if not os.path.exists(distinctiveness_path):
+        return None
+
+    with np.load(distinctiveness_path) as distinctiveness_file:
+        if (int(distinctiveness_file["number_of_photos"]) != feature_distinctiveness.DISTINCTIVENESS_PHOTOS
+                or not np.array_equal(distinctiveness_file["keypoints_xy"], keypoints_xy)):
+            return None
+        return distinctiveness_file["expected_lowe_ratios"], distinctiveness_file["match_rates"]
+
+def calculate_and_save_distinctiveness(terrain_name):
+    """Calculate the expected Lowe ratios and match rates of the saved codebook features and save them with the features' locations."""
+    terrain_map = map_matching.TerrainMap(terrain_name, require_distinctiveness = False)
+    print(f"Calculating distinctiveness of {len(terrain_map.keypoints_xy)} codebook features of terrain '{terrain_name}'.", flush = True)
+    expected_lowe_ratios, match_rates = feature_distinctiveness.calculate_distinctiveness(terrain_map)
+    np.savez(
+        get_terrain_distinctiveness_path(terrain_name),
+        expected_lowe_ratios = expected_lowe_ratios,
+        match_rates = match_rates,
+        keypoints_xy = terrain_map.keypoints_xy,
+        number_of_photos = feature_distinctiveness.DISTINCTIVENESS_PHOTOS,
+    )
+
+    return expected_lowe_ratios, match_rates
+
 def select_window_features(keypoints_xy, scores, map_shape, window_steps):
     """Select the best feature of every window of the agent's view size that slides over the map.
 
@@ -262,6 +298,7 @@ def prepare_terrain_codebooks(
     retrain = False,
     reextract = False,
     recalculate_repeatability = False,
+    recalculate_distinctiveness = False,
     training_fuzzifier = None,
     membership_fuzzifier = None,
     window_steps = None,
@@ -270,12 +307,14 @@ def prepare_terrain_codebooks(
 
     Centers are trained first if they are missing or if retrain is True. Map features are calculated if they are missing or if reextract is True.
     Repeat counts are calculated if they are missing, if the map features were recalculated or if recalculate_repeatability is True. The window
-    selection and the memberships are always recalculated from the saved centers, map features and repeat counts.
+    selection and the memberships are always recalculated from the saved centers, map features and repeat counts. The distinctiveness of the codebook
+    features is calculated if it is missing, if it does not belong to the codebook features or if recalculate_distinctiveness is True.
 
     Args:
         retrain (bool, optional): Retrain the centers. Defaults to False.
         reextract (bool, optional): Recalculate the map features. Defaults to False.
         recalculate_repeatability (bool, optional): Recalculate the repeat counts of map features. Defaults to False.
+        recalculate_distinctiveness (bool, optional): Recalculate the distinctiveness of codebook features. Defaults to False.
         training_fuzzifier (float, optional): Fuzzifier for training the centers. Defaults to constants.TRAINING_FUZZIFIER.
         membership_fuzzifier (float, optional): Fuzzifier for the memberships of map features. Defaults to constants.MEMBERSHIP_FUZZIFIER.
         window_steps (int, optional): The selection window moves by 1/window_steps of its size. Defaults to constants.WINDOW_STEPS.
@@ -336,6 +375,18 @@ def prepare_terrain_codebooks(
             f"{constants.NUMBER_OF_DEGRADED_COPIES} degraded copies (median), median top membership {np.median(memberships.max(axis = 1)):.3f}, "
             f"cluster shares between {100 * cluster_shares.min():.2f}% and {100 * cluster_shares.max():.2f}%."
         )
+
+        distinctiveness = None
+        if not recalculate_distinctiveness:
+            distinctiveness = load_distinctiveness(terrain_name, map_features["keypoints_xy"][kept].astype(np.float64))
+        if distinctiveness is None:
+            distinctiveness = calculate_and_save_distinctiveness(terrain_name)
+        expected_lowe_ratios, match_rates = distinctiveness
+        print(
+            f"Distinctiveness of terrain '{terrain_name}': median expected Lowe ratio {np.median(expected_lowe_ratios):.3f}, "
+            f"{100 * np.mean(expected_lowe_ratios < constants.LOWE_RATIO_THRESHOLD):.1f}% of features below {constants.LOWE_RATIO_THRESHOLD}, "
+            f"median match rate {np.median(match_rates):.2f}."
+        )
 #endregion
 
 if __name__ == '__main__':
@@ -343,6 +394,7 @@ if __name__ == '__main__':
     parser.add_argument("--train", action = "store_true", help = f"Retrain the centers even if {constants.FCM_CENTERS_PATH} already exists.")
     parser.add_argument("--extract", action = "store_true", help = "Recalculate the map features and their repeatability even if they already exist.")
     parser.add_argument("--repeatability", action = "store_true", help = "Recalculate the repeatability of map features even if it already exists.")
+    parser.add_argument("--distinctiveness", action = "store_true", help = "Recalculate the distinctiveness of codebook features even if it already exists.")
     parser.add_argument("--training_m", type = float, default = None, help = f"Fuzzifier for training the centers (default {constants.TRAINING_FUZZIFIER}). Only used when the centers are trained.")
     parser.add_argument("--membership_m", type = float, default = None, help = f"Fuzzifier for the memberships of map features (default {constants.MEMBERSHIP_FUZZIFIER}).")
     parser.add_argument("--window_steps", type = int, default = None, help = f"The selection window of the agent's view size moves by 1/window_steps of its size (default {constants.WINDOW_STEPS}).")
@@ -351,6 +403,7 @@ if __name__ == '__main__':
         arguments.train,
         arguments.extract,
         arguments.repeatability,
+        arguments.distinctiveness,
         arguments.training_m,
         arguments.membership_m,
         arguments.window_steps,

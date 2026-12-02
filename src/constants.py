@@ -3,8 +3,6 @@ import cv2
 
 SIFT_EXTRACTOR = cv2.SIFT_create()
 
-NUMBER_OF_AGENTS = 25
-
 ORIGINAL_IMAGES_DIR = "data/original_images"
 CODEBOOKS_DIR = "codebooks"
 FCM_CENTERS_PATH = f"{CODEBOOKS_DIR}/fcm_centers.npz"
@@ -38,18 +36,49 @@ TERRAIN_NAMES = tuple(TERRAIN_IMAGE_NAMES.keys())
 AGENT_SIZE = np.array([79, 63])
 METERS_PER_PIXEL = 2.0
 
-# Online stage: grid search movement of the main branch. The search area is a near-square grid of cells, one per agent, centered on the drop
-# point. A cell is half a tile of the TILE_GRID_SIZE tile grid. Each agent sweeps its cell in lanes LANE_SPACING_FACTOR view sizes apart.
-TILE_GRID_SIZE = (20, 20)
-LANE_SPACING_FACTOR = 0.8
+# Online stage: initial localization at A (initial_localization.py). The agents are dropped as a random group around the drop point: uniformly inside a
+# disc of DROP_RADIUS_METERS (for NUMBER_OF_AGENTS_ON_PATH agents; the radius grows with the square root of the swarm size, so that the density stays
+# the same), no two closer than MIN_AGENT_DISTANCE_METERS and with a connected communication graph, each with a random heading. The searching agents
+# flock without a goal (alignment, cohesion and separation, flocking.py; the velocity noise of the flight, no wind), one step of CAPTURE_PERIOD seconds
+# per photo, until one of them becomes a leader (stop rule below). A leader publishes NUMBER_OF_SUGGESTIONS suggestions: the most distinctive unused
+# codebook features (feature_distinctiveness.py) within its communication range minus TARGET_ARRIVAL_METERS and the error of two fixes
+# (initial_localization.TARGET_RADIUS_PIXELS), so that a follower checking a suggestion is still the leader's neighbor. A searching agent with leaders
+# in range takes the closest suggestion, flies there (steering directly towards it by its position relative to the leader) and, once it is within
+# TARGET_ARRIVAL_METERS, hovers and takes up to CONFIRMATION_PHOTOS photos to find it; a suggestion not reached within FOLLOW_TIME_LIMIT_SECONDS is
+# given up without counting as a failure. A follower that finds its suggestion becomes a confirmed leader for its neighbors. A leader is confirmed when
+# LEADER_CONFIRMATIONS of its followers found their suggestions (all other agents, if the swarm is smaller) and demoted to searching when as many did
+# not. The confirmed leaders average their estimates every CONSENSUS_PERIOD seconds until all neighbors' values are within CONSENSUS_TOLERANCE_METERS
+# for CONSENSUS_DONE_CYCLES consecutive iterations. At MAX_SEARCH_TIME the agents without an own estimate take one from a neighbor.
+DROP_RADIUS_METERS = 450.0
 # Pixels per simulation second (17 m/s), seconds between photos, and the time limit of the search.
 AGENT_SPEED = 8.5
 CAPTURE_PERIOD = 0.5
 MAX_SEARCH_TIME = 400.0
+NUMBER_OF_SUGGESTIONS = 8
+LEADER_CONFIRMATIONS = 2
+CONFIRMATION_PHOTOS = 3
+TARGET_ARRIVAL_METERS = 30.0
+FOLLOW_TIME_LIMIT_SECONDS = 120.0
+CONSENSUS_PERIOD = 0.1
+CONSENSUS_TOLERANCE_METERS = 1.0
+CONSENSUS_DONE_CYCLES = 3
+# Connectivity rule (initial_localization.keeps_connectivity): an agent that is the only link between parts of its two-hop neighborhood claims only a
+# suggestion that lies within the communication range minus CONNECTIVITY_MARGIN_METERS of an agent of every part (the margin covers the arrival
+# distance of the agent and of the followers it counts on).
+CONNECTIVITY_MARGIN_METERS = 60.0
+# A relay (an agent that holds a link and may not take any suggestion) that has waited this long takes its estimate from a confirmed neighbor (its
+# estimate plus their relative position) and stays where it is.
+RELAY_WAIT_SECONDS = 20.0
+# Termination: the agents flood whether they are done; agents that never hear that all are done (parts that cannot reach each other) end
+# TERMINATION_TIMEOUT_SECONDS after MAX_SEARCH_TIME.
+TERMINATION_TIMEOUT_SECONDS = 30.0
+# Evaluation only: an estimate farther than this from the true position is wrong (also the minimum error of an injected wrong fix, see
+# initial_localization.run_search).
+WRONG_FIX_METERS = 100.0
 
-# Online stage: stop rule of the search. In every photo the agent takes its strongest feature (highest SIFT response) and stops if the Lowe ratio of its
-# descriptor against the map descriptors (nearest / second nearest distance) is below LOWE_RATIO_THRESHOLD. The same threshold marks a reliable fix
-# (fix check of the flight).
+# Online stage: stop rule of the search. In every photo a searching agent takes its strongest feature (highest SIFT response) and becomes a leader if the
+# Lowe ratio of its descriptor against the map descriptors (nearest / second nearest distance) is below LOWE_RATIO_THRESHOLD. The same threshold marks a
+# reliable fix (fix check of the flight).
 LOWE_RATIO_THRESHOLD = 0.7
 # Lowe ratio below which an agent is informed in the flight (swarm_flight.fly). It is higher than LOWE_RATIO_THRESHOLD: about a third
 # of these agents have a wrong descriptor match of their own, but the pattern vote of the informed agents with the candidates of MEMBERSHIP_FUZZIFIER and
@@ -62,24 +91,23 @@ FLIGHT_LOWE_RATIO_THRESHOLD = 0.9
 # overlap larger). Votes
 # of different agents agree if they lie within MATCHING_RADIUS pixels. An agent's position is its feature's map position minus the feature's pixel
 # offset in its photo, which is wrong by a median of 2.4 px (90th percentile 4.9 px, maximum 9.6 px) because the scale, rotation and tilt of the photo
-# are unknown, so the radius has to be wider than the error of two agents.
+# are unknown, so the radius has to be wider than the error of two agents. The initial localization uses the same radius for a follower's check of its
+# suggestion (around the suggestion's expected place in the photo) and twice the radius as the margin for the error of two fixes in the target radius of
+# the suggestions.
 CANDIDATE_OVERLAP_THRESHOLD = 0.89
 MATCHING_RADIUS = 8.0
 
-# Online stage: communication, as on the main branch. Agents communicate only with the agents in the cells up to COMMUNICATION_RING_RANGE rings
-# around their own search cell (1: the up to 8 surrounding cells). Each agent's neighborhood (itself and its neighbors) votes as a subgroup.
-COMMUNICATION_RING_RANGE = 1
-
-# Flight: two agents communicate if they are within COMMUNICATION_RANGE_METERS (swarm_placement.py), and no two agents should be closer than
-# MIN_AGENT_DISTANCE_METERS, the diagonal of an agent's view, so that no two views overlap (separation).
+# Online stage: communication. Two agents communicate, and measure their relative position, if they are within COMMUNICATION_RANGE_METERS
+# (swarm_placement.py). No two agents should be closer than MIN_AGENT_DISTANCE_METERS (separation, a safety distance; also the minimum distance at the
+# drop and between the suggestions of the initial localization). It is much smaller than an agent's view (158 x 126 m), so views can overlap.
 COMMUNICATION_RANGE_METERS = 500.0
-MIN_AGENT_DISTANCE_METERS = float(np.hypot(*AGENT_SIZE)) * METERS_PER_PIXEL
+MIN_AGENT_DISTANCE_METERS = 15.0
 
-# Default swarm size in the flight (the option --swarm_size of swarm_flight.py changes it).
+# Default swarm size in the flight (the option --swarm_size of swarm_flight.py changes it) and the swarm size of the drop radius.
 NUMBER_OF_AGENTS_ON_PATH = 9
 
-# Online stage: flight from A to B (swarm_flight.py). At A the swarm localizes itself with the search and vote of swarm_simulation.py
-# (Lowe stop rule), starts the flight where the search left the agents (only the starting arrangement; the swarm may change its shape) and flies towards B. The flight is simulated in steps of FLIGHT_TIME_STEP seconds. The
+# Online stage: flight from A to B (swarm_flight.py). At A the swarm localizes itself with the leaders, followers and consensus of
+# initial_localization.py, starts the flight where the search left the agents (only the starting arrangement; the swarm may change its shape) and flies towards B. The flight is simulated in steps of FLIGHT_TIME_STEP seconds. The
 # agents make an observation every FLIGHT_PHOTO_PERIOD seconds (1 Hz; a longer period, e.g. 4 s, shows the steps between observations): every agent takes a photo, and every agent
 # with a qualifying feature (lowest Lowe ratio below FLIGHT_LOWE_RATIO_THRESHOLD; all of them, without a limit) and, if its ratio is below LOWE_RATIO_THRESHOLD, a plausible fix (see FIX_JUMP_SPEED_METERS_PER_SECOND)
 # is informed and matches its pattern. An agent whose processing (feature selection, and pattern matching if it is informed) is not finished at the
@@ -91,7 +119,7 @@ NUMBER_OF_AGENTS_ON_PATH = 9
 # rest of the heading that it gets by aligning with its neighbors; the others follow their neighbors. An informed agent also wants a speed that slows down
 # towards B, which enters its speed with the weight FLOCK_GOAL_WEIGHT. An agent whose neighbors' mean position is farther than
 # COHESION_DISTANCE_METERS moves towards it (COHESION_GAIN, per second), so that the swarm stays within communication range, and an agent moves away
-# from neighbors closer than MIN_AGENT_DISTANCE_METERS (SEPARATION_GAIN, per second), so that views do not overlap. There is no prescribed shape. An agent's speed is at most MAX_SPEED_FACTOR times AGENT_SPEED. The swarm stops when the
+# from neighbors closer than MIN_AGENT_DISTANCE_METERS (SEPARATION_GAIN, per second). There is no prescribed shape. An agent's speed is at most MAX_SPEED_FACTOR times AGENT_SPEED. The swarm stops when the
 # latest estimate of its center is within STOP_RADIUS_METERS of B. The swarm flies at AGENT_SPEED, and the simulation disturbs the flight with a constant
 # wind and a random velocity noise of every agent that the swarm does not know about.
 FLIGHT_TIME_STEP = 1.0
@@ -147,6 +175,3 @@ VELOCITY_NOISE_METERS_PER_SECOND = 1.0
 MAX_FLIGHT_TIME_FACTOR = 3.0
 FLIGHT_RESULTS_DIR = "results/fcm_patterns"
 
-# Evaluation: an agent's position estimate is correct if it lies within this many meters of its true position.
-CORRECT_POSITION_TOLERANCE = 10.0
-FCM_RESULTS_DIR = "results/fcm_patterns"

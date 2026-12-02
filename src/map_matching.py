@@ -1,7 +1,7 @@
 """Terrain map used by the agents online: matching of descriptors and fuzzy overlap candidates.
 
 Everything here uses only data an agent can carry: the terrain codebook prepared by prepare_image_dataset.py (positions, RootSIFT descriptors and
-fuzzy memberships of the selected map features, and the fuzzy c-means centers). The terrain image itself is loaded only to simulate the agents'
+fuzzy memberships of the selected map features, and the fuzzy c-means centers) and the distinctiveness of its features (feature_distinctiveness.py). The terrain image itself is loaded only to simulate the agents'
 photos.
 """
 
@@ -19,11 +19,13 @@ MATCHING_CHUNK_SIZE = 32
 class TerrainMap:
     """Codebook and image of one terrain."""
 
-    def __init__(self, terrain_name):
-        """Load the codebook and the image of a terrain.
+    def __init__(self, terrain_name, require_distinctiveness = True):
+        """Load the codebook, the distinctiveness of its features and the image of a terrain.
 
         Args:
             terrain_name (str): One of constants.TERRAIN_NAMES.
+            require_distinctiveness (bool, optional): Raise an error if the distinctiveness is missing or does not belong to the codebook. Only
+                prepare_image_dataset.py, which calculates it, loads the map without it. Defaults to True.
         """
         codebook_path = prepare_image_dataset.get_terrain_codebook_path(terrain_name)
         if not os.path.exists(codebook_path):
@@ -38,6 +40,15 @@ class TerrainMap:
             self.centers = np.ascontiguousarray(codebook["centers"], dtype = np.float32)
             self.membership_fuzzifier = float(codebook["membership_fuzzifier"])
             self.map_shape = tuple(int(value) for value in codebook["map_shape"])
+
+        # Expected Lowe ratio and match rate of every codebook feature in the agents' photos (None while prepare_image_dataset.py calculates them).
+        self.expected_lowe_ratios, self.match_rates = None, None
+        distinctiveness = prepare_image_dataset.load_distinctiveness(terrain_name, self.keypoints_xy)
+        if distinctiveness is not None:
+            self.expected_lowe_ratios, self.match_rates = distinctiveness
+        elif require_distinctiveness:
+            raise FileNotFoundError(f"Distinctiveness of the codebook features of terrain '{terrain_name}' not found or outdated. Run "
+                                    "src/prepare_image_dataset.py first.")
 
         self.terrain_name = terrain_name
         self.squared_descriptor_norms = np.einsum("ij,ij->i", self.descriptors, self.descriptors)
