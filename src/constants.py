@@ -1,3 +1,4 @@
+import sys
 import numpy as np
 import cv2
 
@@ -24,7 +25,12 @@ MEMBERSHIP_FUZZIFIER = 1.5
 NUMBER_OF_DEGRADED_COPIES = 6
 WINDOW_STEPS = 5
 
-TERRAIN_IMAGE_NAMES = {
+# Lab demo mode: running a script with --lab_demo replaces the terrains with the small lab image and the agent's view with LAB_DEMO_AGENT_SIZE. It is
+# read from the command line here, because the view size is used by many modules at import time.
+LAB_DEMO_MODE = "--lab_demo" in sys.argv[1:]
+LAB_DEMO_AGENT_SIZE = np.array([50, 50])
+
+TERRAIN_IMAGE_NAMES = {"lab_demo": "lab_demo_bw.png"} if LAB_DEMO_MODE else {
     "city": "city_bw.png",
     "desert": "desert_bw.png",
     "mountains": "mountains_bw.png",
@@ -33,8 +39,14 @@ TERRAIN_IMAGE_NAMES = {
 TERRAIN_NAMES = tuple(TERRAIN_IMAGE_NAMES.keys())
 
 # Height 100 m, 82 deg diagonal FOV, 4:3 aspect ratio.
-AGENT_SIZE = np.array([79, 63])
-METERS_PER_PIXEL = 2.0
+AGENT_SIZE = LAB_DEMO_AGENT_SIZE if LAB_DEMO_MODE else np.array([79, 63])
+# Lab demo: the image (1357 x 1085 px) covers 4.2 x 3.4 m, 0.0031 m per pixel. Every length below given in meters is stated for the terrain
+# scale (2 m per pixel) and multiplied by LENGTH_SCALE, so in lab demo mode it covers the same number of pixels as on the terrains (the communication range
+# is 250 px, the agent speed AGENT_SPEED is in pixels per second anyway).
+LAB_DEMO_METERS_PER_PIXEL = 0.0031
+TERRAIN_METERS_PER_PIXEL = 2.0
+METERS_PER_PIXEL = LAB_DEMO_METERS_PER_PIXEL if LAB_DEMO_MODE else TERRAIN_METERS_PER_PIXEL
+LENGTH_SCALE = METERS_PER_PIXEL / TERRAIN_METERS_PER_PIXEL
 
 # Online stage: initial localization at A (initial_localization.py). The agents are dropped as a random group around the drop point: uniformly inside a
 # disc of DROP_RADIUS_METERS (for NUMBER_OF_AGENTS_ON_PATH agents; the radius grows with the square root of the swarm size, so that the density stays
@@ -51,7 +63,7 @@ METERS_PER_PIXEL = 2.0
 # neighbor of another chain is decided at once by comparing their estimates with their relative position (within twice MATCHING_RADIUS). The confirmed
 # leaders average their estimates every CONSENSUS_PERIOD seconds until all neighbors' values are within CONSENSUS_TOLERANCE_METERS for
 # CONSENSUS_DONE_CYCLES consecutive iterations. At MAX_SEARCH_TIME the agents without an own estimate take one from a neighbor.
-DROP_RADIUS_METERS = 450.0
+DROP_RADIUS_METERS = 450.0 * LENGTH_SCALE
 # Pixels per simulation second (17 m/s), seconds between photos, and the time limit of the search.
 AGENT_SPEED = 8.5
 CAPTURE_PERIOD = 0.5
@@ -59,27 +71,27 @@ MAX_SEARCH_TIME = 400.0
 NUMBER_OF_SUGGESTIONS = 8
 LEADER_CONFIRMATIONS = 2
 CONFIRMATION_PHOTOS = 3
-TARGET_ARRIVAL_METERS = 30.0
+TARGET_ARRIVAL_METERS = 30.0 * LENGTH_SCALE
 FOLLOW_TIME_LIMIT_SECONDS = 120.0
 CONSENSUS_PERIOD = 0.1
-CONSENSUS_TOLERANCE_METERS = 1.0
+CONSENSUS_TOLERANCE_METERS = 1.0 * LENGTH_SCALE
 CONSENSUS_DONE_CYCLES = 3
 # Connectivity rule (initial_localization.keeps_connectivity): an agent that is the only link between parts of its two-hop neighborhood claims only a
 # suggestion that lies within the communication range minus CONNECTIVITY_MARGIN_METERS of an agent of every part (the margin covers the arrival
 # distance of the agent and of the followers it counts on).
-CONNECTIVITY_MARGIN_METERS = 60.0
+CONNECTIVITY_MARGIN_METERS = 60.0 * LENGTH_SCALE
 # A relay (an agent that holds a link and may not take any suggestion) that has waited this long takes its estimate from a confirmed neighbor (its
 # estimate plus their relative position) and stays where it is.
 RELAY_WAIT_SECONDS = 20.0
 # A follower on its way to its suggestion switches to a suggestion of a leader in range that is closer by at least this distance
 # (initial_localization.claim_suggestions); the old leader gets its suggestion back.
-FOLLOWER_SWITCH_GAIN_METERS = 100.0
+FOLLOWER_SWITCH_GAIN_METERS = 100.0 * LENGTH_SCALE
 # Termination: the agents flood whether they are done; agents that never hear that all are done (parts that cannot reach each other) end
 # TERMINATION_TIMEOUT_SECONDS after MAX_SEARCH_TIME.
 TERMINATION_TIMEOUT_SECONDS = 30.0
 # Evaluation only: an estimate farther than this from the true position is wrong (also the minimum error of an injected wrong fix, see
 # initial_localization.run_search).
-WRONG_FIX_METERS = 100.0
+WRONG_FIX_METERS = 100.0 * LENGTH_SCALE
 
 # Online stage: stop rule of the search. In every photo a searching agent takes its strongest feature (highest SIFT response) and becomes a leader if the
 # Lowe ratio of its descriptor against the map descriptors (nearest / second nearest distance) is below LOWE_RATIO_THRESHOLD. The same threshold marks a
@@ -89,7 +101,9 @@ LOWE_RATIO_THRESHOLD = 0.7
 # of these agents have a wrong descriptor match of their own, but the pattern vote of the informed agents with the candidates of MEMBERSHIP_FUZZIFIER and
 # CANDIDATE_OVERLAP_THRESHOLD stays right and gives an estimate about twice as often as with 0.7 (docs/fcm_patterns.md, results). LOWE_RATIO_THRESHOLD
 # stays for the stop rule of the search and the fix check, which use the agents' own matches.
-FLIGHT_LOWE_RATIO_THRESHOLD = 0.9
+# In the lab demo it is 1.0 (every agent with a feature is informed, the vote filters): the lab codebook is small and weakly distinctive, so few agents are
+# below 0.9, and with 1.0 the flights arrive about twice as often at the same accurate estimates (60 flights, vote thresholds unchanged).
+FLIGHT_LOWE_RATIO_THRESHOLD = 1.0 if LAB_DEMO_MODE else 0.9
 
 # Online stage: pattern vote. Map features whose fuzzy overlap with an agent feature exceeds CANDIDATE_OVERLAP_THRESHOLD are its candidates (0.89
 # with MEMBERSHIP_FUZZIFIER 1.5: about 170 candidates per feature; the threshold has to change with the fuzzifier, because softer memberships make every
@@ -104,9 +118,9 @@ MATCHING_RADIUS = 8.0
 
 # Online stage: communication. Two agents communicate, and measure their relative position, if they are within COMMUNICATION_RANGE_METERS
 # (swarm_placement.py). No two agents should be closer than MIN_AGENT_DISTANCE_METERS (separation, a safety distance; also the minimum distance at the
-# drop and between the suggestions of the initial localization). It is much smaller than an agent's view (158 x 126 m), so views can overlap.
-COMMUNICATION_RANGE_METERS = 500.0
-MIN_AGENT_DISTANCE_METERS = 15.0
+# drop and between the suggestions of the initial localization). It is much smaller than an agent's view (158 x 126 m), so views can overlap. In the lab demo it is 0.2 m (65 px, more than the 50 px view).
+COMMUNICATION_RANGE_METERS = 500.0 * LENGTH_SCALE
+MIN_AGENT_DISTANCE_METERS = 0.2 if LAB_DEMO_MODE else 15.0
 
 # Default swarm size in the flight (the option --swarm_size of swarm_flight.py changes it) and the swarm size of the drop radius.
 NUMBER_OF_AGENTS_ON_PATH = 9
@@ -148,7 +162,7 @@ FLOCK_GOAL_WEIGHT = 3.0
 # grows fastest for few agents, flattens for many, and is 1 (steering directly to the goal) when FULL_WEIGHT_PARTICIPANTS agents are informed.
 FULL_WEIGHT_PARTICIPANTS = 9
 WEIGHT_STEEPNESS = 2.0
-COHESION_DISTANCE_METERS = 350.0
+COHESION_DISTANCE_METERS = 350.0 * LENGTH_SCALE
 COHESION_GAIN = 0.2
 SEPARATION_GAIN = 0.5
 # An informed agent wants to fly at most at the distance of the estimated subpattern center from B divided by this time, so that the swarm slows down towards B and does not
@@ -163,19 +177,22 @@ MAX_SPEED_FACTOR = 1.3
 # errors of the two fixes, the new fix is rejected and the agent is not informed in that observation. Comparing with the last accepted fix (not simply
 # the previous one) keeps a wrong match that repeats in consecutive photos out. So that a wrong reference cannot block an agent, FIX_RECOVERY_FIXES
 # consecutive rejected fixes that are plausible with respect to each other are accepted and become the new reference.
-FIX_JUMP_SPEED_METERS_PER_SECOND = 30.0
-FIX_JUMP_MARGIN_METERS = 40.0
+FIX_JUMP_SPEED_METERS_PER_SECOND = 30.0 * LENGTH_SCALE
+FIX_JUMP_MARGIN_METERS = 40.0 * LENGTH_SCALE
 FIX_RECOVERY_FIXES = 3
-PATH_MARGIN_METERS = 1500.0
-# A and B are drawn at random inside the map (keeping PATH_MARGIN_METERS from its border) and must be at least MIN_PATH_DISTANCE_METERS apart.
-MIN_PATH_DISTANCE_METERS = 5000.0
-STOP_RADIUS_METERS = 75.0
+# A and B keep PATH_MARGIN_METERS from the map border, at least the swarm's drop radius plus PATH_DROP_BORDER_PIXELS (swarm_flight.plan_path). The lab
+# image is small, so its flights use smaller values.
+PATH_MARGIN_METERS = 250.0 * METERS_PER_PIXEL if LAB_DEMO_MODE else 1500.0
+PATH_DROP_BORDER_PIXELS = 50.0 if LAB_DEMO_MODE else 200.0
+# A and B are drawn at random inside the map and must be at least MIN_PATH_DISTANCE_METERS apart (600 px in the lab demo).
+MIN_PATH_DISTANCE_METERS = 600.0 * METERS_PER_PIXEL if LAB_DEMO_MODE else 5000.0
+STOP_RADIUS_METERS = 75.0 * LENGTH_SCALE
 # A flight counts as arrived if the swarm stopped and its true center is within this distance of B.
-ARRIVAL_TOLERANCE_METERS = 100.0
+ARRIVAL_TOLERANCE_METERS = 100.0 * LENGTH_SCALE
 # Every flight has its own constant wind: a uniformly random direction and a speed drawn uniformly from WIND_SPEED_RANGE_METERS_PER_SECOND (it must stay
 # below the slowest approach speed, MIN_APPROACH_SPEED_FACTOR * AGENT_SPEED = 6 m/s, so that the swarm can still reach B against it).
-WIND_SPEED_RANGE_METERS_PER_SECOND = (0.0, 3.0)
-VELOCITY_NOISE_METERS_PER_SECOND = 1.0
+WIND_SPEED_RANGE_METERS_PER_SECOND = (0.0, 3.0 * LENGTH_SCALE)
+VELOCITY_NOISE_METERS_PER_SECOND = 1.0 * LENGTH_SCALE
 # A flight that takes MAX_FLIGHT_TIME_FACTOR times the nominal duration of the path is stopped as failed.
 MAX_FLIGHT_TIME_FACTOR = 3.0
 FLIGHT_RESULTS_DIR = "results/fcm_patterns"

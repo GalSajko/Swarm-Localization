@@ -12,6 +12,9 @@ range):
 4. Following: a searching agent with leaders in range claims the closest of their suggestions (see the connectivity rule below), flies there by its position relative to the leader
    (measured directly) and checks whether its photo shows the suggested feature at the expected place (SearchAgent.check_target). The target radius is
    the communication range minus the arrival distance and the error of two fixes, so the follower stays the leader's neighbor.
+   An agent does not claim a suggestion that is closer than the minimum agent distance to a neighbor that does not search (is_place_free). A follower
+   whose suggestion later gets that close to a hovering agent (or to a follower with a lower id) gives it up, because flocking's separation keeps it
+   away (is_target_blocked); the suggestion is not offered again.
 5. Results: a leader by its own fix is the root of a chain. A follower that finds its suggestion has its own estimate and leads its own neighbors; if
    the root of its chain is still pending, it is a provisional leader, whose estimate counts only when the root is confirmed. Every found or failed
    check in the chain counts for the root. The root is confirmed with LEADER_CONFIRMATIONS found checks, together with its whole chain; with as many
@@ -96,6 +99,26 @@ def suggestion_place(leader, suggestion, terrain_map):
     position plus the feature's map position minus the leader's estimate (relative positions, measured directly)."""
     return leader.position + terrain_map.keypoints_xy[suggestion] - leader.estimate
 
+def is_place_free(agent, place, agents):
+    """Whether an agent may go to a place without breaking the minimum agent distance: no neighbor of the agent that does not search (hovering agents and
+    followers, the latter at their suggestions: SearchAgent.predicted_position) is closer to the place than swarm_placement.MIN_AGENT_DISTANCE_PIXELS.
+    Searching agents are ignored, because they fly on (flocking keeps them apart)."""
+    return all(np.linalg.norm(other.predicted_position() - place) >= swarm_placement.MIN_AGENT_DISTANCE_PIXELS
+               for other in agents if other is not agent and other.role != SEARCHING and are_neighbors(agent, other))
+
+def is_target_blocked(follower, agents):
+    """Whether a follower on its way can never check its suggestion, because a hovering agent, or a follower with a lower id that flies to its own
+    suggestion, is closer to the suggestion's place than the minimum agent distance (the separation of flocking keeps the follower away from it)."""
+    place = follower.predicted_position()
+    for other in agents:
+        if other is follower or other.role == SEARCHING or not are_neighbors(follower, other):
+            continue
+        if other.is_moving and other.agent_id > follower.agent_id:
+            continue
+        if np.linalg.norm(other.predicted_position() - place) < swarm_placement.MIN_AGENT_DISTANCE_PIXELS:
+            return True
+    return False
+
 def find_link_components(agent, agents, two_hop):
     """The connectivity rule's view of an agent's two-hop neighborhood: the connected components (communication range, at the agents' predicted
     positions, SearchAgent.predicted_position) of the agents within two hops without the agent itself, keeping those that contain one of its
@@ -149,6 +172,8 @@ def claim_suggestions(agents, terrain_map, time, adjacency):
        anything searches again. A relay that has waited RELAY_WAIT_SECONDS takes its estimate from a confirmed neighbor (its estimate plus their
        relative position) and stays where it is as a derived leader.
 
+    Offers whose place is closer than the minimum agent distance to a neighbor that does not search (is_place_free) are not taken.
+
     4. A follower that is still on its way may switch to another suggestion of a leader in range if that one is closer by at least
        constants.FOLLOWER_SWITCH_GAIN_METERS (for example of a leader that appeared after it claimed). It claims like any agent, and its old leader
        puts the old suggestion back on its list. A follower that has arrived finishes its check.
@@ -170,6 +195,7 @@ def claim_suggestions(agents, terrain_map, time, adjacency):
         if is_switching:
             remaining = np.linalg.norm(agent.target_xy - agent.believed_position())
             offers = [offer for offer in offers if np.linalg.norm(suggestion_place(*offer, terrain_map) - agent.position) <= remaining - switch_gain]
+        offers = [offer for offer in offers if is_place_free(agent, suggestion_place(*offer, terrain_map), agents)]
         if not offers:
             continue
         components = find_link_components(agent, agents, two_hop)
@@ -444,11 +470,14 @@ def run_search(agents, terrain_map, random_generator, on_step = None, leader_low
                         leaders += 1
                         counts["wrong_leaders"] += is_wrong(agent)
 
-        # Followers: arrival at the suggestion, its check, or giving up a suggestion that was not reached in time.
+        # Followers: arrival at the suggestion, its check, or giving up a suggestion that is blocked by another agent or was not reached in time.
         for agent in agents:
             if agent.role != FOLLOWER:
                 continue
             if agent.photos_left == 0:
+                if is_target_blocked(agent, agents):
+                    agent.release()
+                    continue
                 if np.linalg.norm(agent.target_xy - agent.believed_position()) <= arrival:
                     agent.photos_left = constants.CONFIRMATION_PHOTOS
                     check_faults[agent.agent_id] = None

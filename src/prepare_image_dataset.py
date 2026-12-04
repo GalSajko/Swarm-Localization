@@ -391,6 +391,7 @@ def prepare_terrain_codebooks(
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description = "Prepare fuzzy c-means centers and terrain codebooks. Run from the project's root directory.")
+    parser.add_argument("--lab_demo", action = "store_true", help = "Prepare only the lab demo codebook, with windows of the lab demo agent view (constants.LAB_DEMO_AGENT_SIZE), instead of the terrains.")
     parser.add_argument("--train", action = "store_true", help = f"Retrain the centers even if {constants.FCM_CENTERS_PATH} already exists.")
     parser.add_argument("--extract", action = "store_true", help = "Recalculate the map features and their repeatability even if they already exist.")
     parser.add_argument("--repeatability", action = "store_true", help = "Recalculate the repeatability of map features even if it already exists.")

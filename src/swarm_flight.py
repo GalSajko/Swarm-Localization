@@ -77,7 +77,7 @@ def plan_path(map_shape, random_generator, swarm_size = None):
     """
     map_height, map_width = map_shape
     number_of_agents = constants.NUMBER_OF_AGENTS_ON_PATH if swarm_size is None else swarm_size
-    margin = max(constants.PATH_MARGIN_METERS / constants.METERS_PER_PIXEL, swarm_placement.calculate_drop_radius(number_of_agents) + 200.0)
+    margin = max(constants.PATH_MARGIN_METERS / constants.METERS_PER_PIXEL, swarm_placement.calculate_drop_radius(number_of_agents) + constants.PATH_DROP_BORDER_PIXELS)
     minimum_distance = constants.MIN_PATH_DISTANCE_METERS / constants.METERS_PER_PIXEL
     low, high = np.array([margin, margin]), np.array([map_width - margin, map_height - margin])
     while True:
@@ -484,7 +484,7 @@ class FlightView:
     MAX_START_HEIGHT = 900
 
     def __init__(self, terrain_map, path, search_points, is_start = False):
-        """Prepare the map crop: around the path and the search area for the flight, or zoomed in on the search area for the initial localization.
+        """Prepare the map crop: around the path and the search area for the flight, or zoomed in on the search area for the initial localization (the whole image in lab demo mode).
 
         Args:
             terrain_map (map_matching.TerrainMap): Terrain of the flight.
@@ -495,7 +495,11 @@ class FlightView:
         height, width = terrain_map.map_shape
         search_points = np.asarray(search_points, dtype = np.float64)
         search_low, search_high = search_points.min(axis = 0), search_points.max(axis = 0)
-        if is_start:
+        if constants.LAB_DEMO_MODE:
+            # The lab image is small: both views show all of it, without zooming in.
+            low, high = np.zeros(2), np.array([width, height], dtype = np.float64)
+            self.scale = min(1.0, self.MAX_WIDTH / width, self.MAX_START_HEIGHT / height)
+        elif is_start:
             low = np.maximum(search_low - self.START_MARGIN, 0.0)
             high = np.minimum(search_high + self.START_MARGIN, [width, height])
             self.scale = min(self.MAX_WIDTH / (high[0] - low[0]), self.MAX_START_HEIGHT / (high[1] - low[1]))
@@ -789,6 +793,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description = "Simulate the flight of a swarm from A to B, guided by its observations. Run from the project's root directory.")
     parser.add_argument("--experiment_name", default = "flight", help = f"Results go to {constants.FLIGHT_RESULTS_DIR}/<experiment_name>/ (default 'flight').")
     parser.add_argument("--terrains", nargs = "+", choices = constants.TERRAIN_NAMES, default = list(constants.TERRAIN_NAMES), help = "Terrains to simulate (default all).")
+    parser.add_argument("--lab_demo", action = "store_true", help = "Lab demo: simulate the lab image (the only terrain) with a 50 x 50 px agent view instead of the terrains. Needs the lab codebook from prepare_image_dataset.py --lab_demo.")
+    sensing = parser.add_mutually_exclusive_group()
+    sensing.add_argument("--assume_position", action = "store_true", help = "Run the algorithm that assumes that agents know the relative position (distance and direction) of their neighbors. This is the current algorithm and the default.")
+    sensing.add_argument("--assume_distance", action = "store_true", help = "Run the algorithm that assumes that agents know only their distances to their neighbors. Not implemented yet.")
     parser.add_argument("--trials", type = int, default = 20, help = "Flights per terrain (default 20).")
     parser.add_argument("--seed", type = int, default = 0, help = "Seed of the first flight; flight i uses seed + i (default 0).")
     parser.add_argument("--workers", type = int, default = 1, help = "Worker processes that run flights in parallel (default 1). The results do not depend on it.")
@@ -805,6 +813,8 @@ if __name__ == "__main__":
     parser.add_argument("--speedup", type = float, default = 5.0, help = "Playback speed of --visualize relative to real time (default 5: 0.2 s per step of 1 s).")
     parser.add_argument("--save_image", default = None, help = "With --visualize: save the last frame to this png file.")
     arguments = parser.parse_args()
+    if arguments.assume_distance:
+        parser.error("--assume_distance is not implemented yet.")
     if arguments.swarm_size < 1:
         parser.error("--swarm_size must be at least 1.")
     for name in ("wrong_fix_rate", "false_check_rate", "missed_check_rate"):
