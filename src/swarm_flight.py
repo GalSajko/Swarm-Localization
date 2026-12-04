@@ -801,8 +801,8 @@ if __name__ == "__main__":
     parser.add_argument("--seed", type = int, default = 0, help = "Seed of the first flight; flight i uses seed + i (default 0).")
     parser.add_argument("--workers", type = int, default = 1, help = "Worker processes that run flights in parallel (default 1). The results do not depend on it.")
     parser.add_argument("--swarm_size", type = int, default = constants.NUMBER_OF_AGENTS_ON_PATH, help = f"Number of agents (default {constants.NUMBER_OF_AGENTS_ON_PATH}). Any size of 1 or more: the agents are dropped as a random group around A (the drop disc grows with the square root of the size), search by flocking, start the flight where the search left them and may take any shape during the flight, and a swarm of 1 localizes itself exactly like a larger swarm (memberships, candidates, pattern vote) with itself as the only participant.")
-    parser.add_argument("--lowe_threshold", type = float, default = constants.FLIGHT_LOWE_RATIO_THRESHOLD, help = f"Lowe ratio below which an agent is informed (default {constants.FLIGHT_LOWE_RATIO_THRESHOLD}).")
-    parser.add_argument("--leader_lowe_threshold", type = float, default = constants.LOWE_RATIO_THRESHOLD, help = f"Initial localization: Lowe ratio below which a searching agent becomes a leader (default {constants.LOWE_RATIO_THRESHOLD}); higher values make the single-agent fixes less reliable.")
+    parser.add_argument("--flight_lowe_threshold", type = float, default = constants.FLIGHT_LOWE_RATIO_THRESHOLD, help = f"Flight to B: Lowe ratio below which an agent is informed (default {constants.FLIGHT_LOWE_RATIO_THRESHOLD}).")
+    parser.add_argument("--initial_lowe_threshold", type = float, default = constants.LOWE_RATIO_THRESHOLD, help = f"Initial localization: Lowe ratio below which a searching agent becomes a leader (default {constants.LOWE_RATIO_THRESHOLD}); higher values make the single-agent fixes less reliable.")
     parser.add_argument("--wrong_fix_rate", type = float, default = 0.0, help = "Initial localization: probability that a new leader's fix is replaced by a wrong one, at least 100 m off (default 0).")
     parser.add_argument("--false_check_rate", type = float, default = 0.0, help = "Initial localization: probability that a follower's check reports its suggestion found where its photo does not show it (default 0).")
     parser.add_argument("--missed_check_rate", type = float, default = 0.0, help = "Initial localization: probability that a follower's check reports its suggestion not found, whatever its photos show (default 0).")
@@ -822,14 +822,14 @@ if __name__ == "__main__":
             parser.error(f"--{name} must be between 0 and 1.")
     if arguments.false_check_rate + arguments.missed_check_rate > 1.0:
         parser.error("--false_check_rate and --missed_check_rate must not add up to more than 1.")
-    initial_options = {"leader_lowe_threshold": arguments.leader_lowe_threshold, "wrong_fix_rate": arguments.wrong_fix_rate,
+    initial_options = {"leader_lowe_threshold": arguments.initial_lowe_threshold, "wrong_fix_rate": arguments.wrong_fix_rate,
                        "confirm": not arguments.no_confirmation, "false_check_rate": arguments.false_check_rate,
                        "missed_check_rate": arguments.missed_check_rate}
 
     if arguments.visualize:
         visualize_flight(arguments.terrains[0], arguments.seed, arguments.speedup, not arguments.no_observations, arguments.save_image,
-                         arguments.lowe_threshold, arguments.swarm_size, initial_options)
+                         arguments.flight_lowe_threshold, arguments.swarm_size, initial_options)
     else:
         run_flight_experiment(arguments.experiment_name, arguments.terrains, arguments.trials, arguments.seed, arguments.workers,
-                              not arguments.no_observations, arguments.log_steps, arguments.lowe_threshold,
+                              not arguments.no_observations, arguments.log_steps, arguments.flight_lowe_threshold,
                               arguments.swarm_size, initial_options)

@@ -139,10 +139,10 @@ If you do not have `ims_gray.npy`, create it with `.venv/bin/pip install kaggleh
 ## Prepare the codebooks
 
 ```bash
-.venv/bin/python src/prepare_image_dataset.py [--train] [--extract] [--repeatability] [--distinctiveness] [--training_m=<m>] [--membership_m=<m>] [--window_steps=<s>]
+.venv/bin/python src/prepare_image_dataset.py [--train] [--extract] [--repeatability] [--distinctiveness] [--training_m=<m>] [--membership_m=<m>] [--window_steps=<s>] [--lab_demo]
 ```
 
-Steps 1-3 and 5 are slow and only run when their output is missing or when they are forced. Step 4 is fast and always runs. Step 5 takes about 5 minutes per terrain.
+All options are listed in [Command-line options](#command-line-options). Steps 1-3 and 5 are slow and only run when their output is missing or when they are forced. Step 4 is fast and always runs. Step 5 takes about 5 minutes per terrain.
 
 | step | output in `codebooks/` | runs when |
 |---|---|---|
@@ -166,27 +166,32 @@ File contents:
 ## Fly from A to B
 
 ```bash
-.venv/bin/python src/swarm_flight.py [--experiment_name=<name>] [--terrains <terrain> ...] [--trials=<t>] [--seed=<s>] [--workers=<w>] [--swarm_size=<n>] [--lowe_threshold=<value>] [--leader_lowe_threshold=<value>] [--wrong_fix_rate=<p>] [--false_check_rate=<p>] [--missed_check_rate=<p>] [--no_confirmation] [--no_observations] [--log_steps] [--lab_demo] [--assume_position | --assume_distance]
-.venv/bin/python src/swarm_flight.py --visualize [--terrains <terrain>] [--seed=<s>] [--speedup=<x>] [--save_image=<file.png>] [--swarm_size=<n>] [--lowe_threshold=<value>] [--no_observations]
+.venv/bin/python src/swarm_flight.py [--experiment_name=<name>] [--terrains <terrain> ...] [--trials=<t>] [--seed=<s>] [--workers=<w>] [--swarm_size=<n>] [--flight_lowe_threshold=<value>] [--initial_lowe_threshold=<value>] [--wrong_fix_rate=<p>] [--false_check_rate=<p>] [--missed_check_rate=<p>] [--no_confirmation] [--no_observations] [--log_steps] [--lab_demo] [--assume_position | --assume_distance]
+.venv/bin/python src/swarm_flight.py --visualize [--terrains <terrain>] [--seed=<s>] [--speedup=<x>] [--save_image=<file.png>] [--swarm_size=<n>] [--flight_lowe_threshold=<value>] [--initial_lowe_threshold=<value>] [--wrong_fix_rate=<p>] [--false_check_rate=<p>] [--missed_check_rate=<p>] [--no_confirmation] [--no_observations] [--lab_demo] [--assume_position | --assume_distance]
 ```
 
 Defaults: experiment `flight`, all four terrains, 20 flights per terrain, seed 0, 1 worker, 9 agents. A, B and the wind follow from the flight's seed, so the same seed repeats the same flights.
 
-- `--assume_position` runs the algorithm described here, which assumes that agents know the relative position (distance and direction) of their neighbors; it is the default. `--assume_distance` is reserved for a second algorithm that assumes only distances between neighbors; it is not implemented yet and exits with an error. The two options exclude each other.
-- `--lab_demo` (also accepted by `src/prepare_image_dataset.py`) switches to the lab demo: the only terrain is `lab_demo` (`data/original_images/lab_demo_bw.png`), the agent's view is 50 x 50 px (`constants.LAB_DEMO_AGENT_SIZE`) and flights are shorter: A and B are at least 600 px apart (`constants.MIN_PATH_DISTANCE_METERS`) and keep a smaller distance from the border (`constants.PATH_MARGIN_METERS`, `constants.PATH_DROP_BORDER_PIXELS`). The image (1357 x 1085 px) covers 4.2 x 3.4 m (`constants.LAB_DEMO_METERS_PER_PIXEL`, 0.0031 m per pixel). Every length in meters is multiplied by `constants.LENGTH_SCALE` (lab scale / terrain scale), so it covers the same number of pixels as on the terrains (for example the communication range is 250 px), and `AGENT_SPEED` stays in pixels per second. Reported distances are in real meters, so they are tiny (results are printed in whole meters). Its in-flight Lowe threshold is 1.0 instead of 0.9 (tuned on 60 lab flights; the other pattern matching thresholds are unchanged, because changing them did not help or made the estimates less accurate). Run `src/prepare_image_dataset.py --lab_demo` once to build its codebook.
+All options are listed in [Command-line options](#command-line-options). The observation period, processing times, flocking gains and all other parameters are in `constants.py`.
 
-- `--swarm_size` sets the number of agents (any size of 1 or more). The drop disc grows with the square root of the size, and A and B keep more distance from the map border when the disc is wider than 1.5 km. A swarm of 1 runs exactly the same algorithm, as its own only participant.
-- `--lowe_threshold` sets the Lowe ratio below which an agent is informed (default 0.9, 1.0 in lab demo mode, `constants.FLIGHT_LOWE_RATIO_THRESHOLD`).
-- `--leader_lowe_threshold`, `--wrong_fix_rate` and `--no_confirmation` test the initial localization with worse single-agent fixes: the Lowe ratio below which a searching agent becomes a leader (default 0.7; higher values let the matcher be wrong more often), the probability that a new leader's fix is replaced by a wrong one at least 100 m off (default 0), and the reference without checks, in which every agent searches until its own fix and uses it unchecked. `--false_check_rate` and `--missed_check_rate` degrade the followers' checks: the probability that a check reports its suggestion found where the photo does not show it (the follower then takes its believed position in the leader's frame as its estimate), and that it reports it not found whatever the photos show (default 0, drawn once per check). All of them act on the initial localization only, and they also work with `--visualize`.
-- `--no_observations` is a reference without observations during the flight: the swarm keeps its initial heading towards B for the nominal duration.
-- `--log_steps` also writes `flight_steps.csv`, one row per step (true and estimated position, estimate errors, informed agents).
-- The observation period, processing times, flocking gains and all other parameters are in `constants.py`.
+### Lab demo
+
+`--lab_demo` (also accepted by `src/prepare_image_dataset.py`, which then prepares only the lab codebook; run it once) replaces the terrains with a lab image:
+
+- the only terrain is `lab_demo` (`data/original_images/lab_demo_bw.png`, 1357 x 1085 px covering 4.2 x 3.4 m, 0.0031 m per pixel, `constants.LAB_DEMO_METERS_PER_PIXEL`);
+- the agent's view is 50 x 50 px (`constants.LAB_DEMO_AGENT_SIZE`) and the minimum distance between agents is 0.2 m (65 px);
+- every other length in meters is multiplied by `constants.LENGTH_SCALE` (lab scale / terrain scale), so it covers the same number of pixels as on the terrains (for example the communication range is 250 px), and `AGENT_SPEED` stays in pixels per second;
+- flights are shorter: A and B are at least 600 px apart (`constants.MIN_PATH_DISTANCE_METERS`) and keep a smaller distance from the border (`constants.PATH_MARGIN_METERS`, `constants.PATH_DROP_BORDER_PIXELS`);
+- the in-flight Lowe threshold is 1.0 instead of 0.9 (tuned on 60 lab flights; the other pattern matching thresholds are unchanged, because changing them did not help or made the estimates less accurate);
+- the visualization shows the whole image, without zooming in.
+
+Reported distances are in real meters, so they are tiny (the console prints whole meters).
 
 ### Visualization
 
 `--visualize` shows one flight (the first terrain given and the seed) live in an OpenCV window:
 
-1. **Initial localization at A** (recorded first, then replayed zoomed in on the area the agents covered): every agent in its own color (the same in the flight) with its track, view, communication range (thin circle, 500 m) and a label with its id and role (S searching, P pending leader, V provisional leader, L confirmed leader with a bold view, F follower, R relay, D estimate derived from a neighbor); the leaders' open suggestions as small circles in the leader's color, a line from every follower to its suggestion, the feature of each estimate (diamond) and the consensus values (magenta x). `q` skips the replay, space pauses.
+1. **Initial localization at A** (recorded first, then replayed zoomed in on the area the agents covered; the whole image in lab demo mode): every agent in its own color (the same in the flight) with its track, view, communication range (thin circle, 500 m; 250 px) and a label with its id and role (S searching, P pending leader, V provisional leader, L confirmed leader with a bold view, F follower, R relay, D estimate derived from a neighbor); the leaders' open suggestions as small circles in the leader's color, a line from every follower to its suggestion, the feature of each estimate (diamond) and the consensus values (magenta x). `q` skips the replay, space pauses.
 2. **Result:** the agents, the estimated swarm center (bold orange), the true center (green circle), the error, the duration and the number of leaders and demoted leaders. Any key starts the flight, `q` quits.
 3. **Flight:** the agents in their own colors with their views, communication ranges (thin circles) and headings (bold: informed in the last observation), the true track of the swarm center (green), an orange cross for every subpattern center estimate (bold when new, then fading), a wind dial, and a header with the time, the time since the last estimate and the estimate's error.
 
@@ -203,3 +208,73 @@ Defaults: experiment `flight`, all four terrains, 20 flights per terrain, seed 0
 - the number of steps, of observations and of steps with an estimate, the median and 90th percentile estimate error, the estimates wrong by more than 100 m, the mean number of informed agents per observation, the longest time without an estimate and the median error of the position estimate over the flight;
 - the smallest distance between two agents, the median and largest swarm radius, and the steps in which the communication graph was not connected;
 - the number of fixes rejected as implausible (`rejected_fixes`) and the wind speed and direction.
+
+## Command-line options
+
+Run every script from the repository root. Options that are not listed are not accepted.
+
+### `src/download_dataset.py`
+
+| option | default | meaning |
+|---|---|---|
+| `--force` | off | Overwrite `data/training_data/ims_gray.npy` if it already exists. |
+
+### `src/prepare_image_dataset.py`
+
+| option | default | meaning |
+|---|---|---|
+| `--train` | off | Retrain the cluster centers (step 1) even if `codebooks/fcm_centers.npz` exists. |
+| `--extract` | off | Recalculate the map features and their repeatability (steps 2 and 3) even if they exist. |
+| `--repeatability` | off | Recalculate the repeatability of the map features (step 3) even if it exists. |
+| `--distinctiveness` | off | Recalculate the distinctiveness of the codebook features (step 5) even if it exists. |
+| `--training_m=<m>` | 1.1 | Fuzzifier of the center training (`constants.TRAINING_FUZZIFIER`). Only used when the centers are trained, so it needs `--train`. |
+| `--membership_m=<m>` | 1.5 | Fuzzifier of the memberships of the codebook features (`constants.MEMBERSHIP_FUZZIFIER`). Only repeats step 4. |
+| `--window_steps=<s>` | 5 | The selection window of the agent's view size moves by 1/s of its size (`constants.WINDOW_STEPS`). Only repeats step 4. |
+| `--lab_demo` | off | Prepare only the lab demo codebook, with windows of the lab demo view (see [Lab demo](#lab-demo)). |
+
+### `src/swarm_flight.py`
+
+Experiment:
+
+| option | default | meaning |
+|---|---|---|
+| `--experiment_name=<name>` | `flight` | Results go to `results/fcm_patterns/<name>/`. Ignored by `--visualize`. |
+| `--terrains <terrain> ...` | all terrains | Terrains to simulate: `city`, `desert`, `mountains`, `rural` (`lab_demo` with `--lab_demo`). `--visualize` uses the first one. |
+| `--trials=<t>` | 20 | Flights per terrain. Ignored by `--visualize`. |
+| `--seed=<s>` | 0 | Seed of the first flight; flight i uses seed + i. A, B and the wind follow from the seed. |
+| `--workers=<w>` | 1 | Worker processes that run flights in parallel. The results do not depend on it. Ignored by `--visualize`. |
+| `--swarm_size=<n>` | 9 | Number of agents, any size of 1 or more. The drop disc grows with the square root of the size, and A and B keep more distance from the map border when the disc is wider than the border margin. A swarm of 1 runs the same algorithm as its own only participant. |
+| `--log_steps` | off | Also write `flight_steps.csv`, one row per step (true and estimated position, estimate errors, informed agents). Ignored by `--visualize`. |
+| `--lab_demo` | off | Simulate the lab image instead of the terrains (see [Lab demo](#lab-demo)). Needs the lab codebook from `prepare_image_dataset.py --lab_demo`. |
+
+Algorithm (the two options exclude each other):
+
+| option | default | meaning |
+|---|---|---|
+| `--assume_position` | on | Run the current algorithm, which assumes that agents know the relative position (distance and direction) of their neighbors. |
+| `--assume_distance` | off | Reserved for an algorithm that assumes only distances between neighbors. Not implemented yet: the script exits with an error. |
+
+Pattern matching:
+
+| option | default | meaning |
+|---|---|---|
+| `--flight_lowe_threshold=<value>` | 0.9 (1.0 with `--lab_demo`) | Flight to B: Lowe ratio below which an agent is informed (`constants.FLIGHT_LOWE_RATIO_THRESHOLD`). |
+| `--initial_lowe_threshold=<value>` | 0.7 | Initial localization: Lowe ratio below which a searching agent becomes a leader (`constants.LOWE_RATIO_THRESHOLD`). Higher values let the single-agent fixes be wrong more often. The fix check of the flight keeps 0.7. |
+
+Tests of the initial localization (they act on the initial localization only):
+
+| option | default | meaning |
+|---|---|---|
+| `--wrong_fix_rate=<p>` | 0 | Probability that a new leader's fix is replaced by a wrong one, at least 100 m off (`constants.WRONG_FIX_METERS`). |
+| `--false_check_rate=<p>` | 0 | Probability that a follower's check reports its suggestion found where its photo does not show it; the follower then takes its believed position in the leader's frame as its estimate. Drawn once per check. |
+| `--missed_check_rate=<p>` | 0 | Probability that a follower's check reports its suggestion not found, whatever its photos show. Drawn once per check. `--false_check_rate` and `--missed_check_rate` together must not exceed 1. |
+| `--no_confirmation` | off | Reference without checks: every agent searches until its own fix and uses it unchecked. |
+
+References and visualization:
+
+| option | default | meaning |
+|---|---|---|
+| `--no_observations` | off | Reference without observations during the flight: the swarm keeps its initial heading towards B for the nominal duration. |
+| `--visualize` | off | Show one flight live in a window (the first terrain and the seed) instead of running an experiment (see [Visualization](#visualization)). |
+| `--speedup=<x>` | 5 | With `--visualize`: playback speed relative to real time. |
+| `--save_image=<file.png>` | none | With `--visualize`: save the last frame to this file. |
